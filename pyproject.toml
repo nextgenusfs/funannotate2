@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "funannotate2"
-version = "26.6.21"
+version = "26.12.21"
 description = "Funannotate2: eukarytoic genome annotation pipeline"
 readme = {file = "README.md", content-type = "text/markdown"}
 authors = [
@@ -15,9 +15,9 @@ dependencies = [
     "natsort",
     "numpy",
     "mappy",
-    "gfftk>=26.5.22",
-    "buscolite>=26.6.21",
-    "gapmm2>=26.5.22",
+    "gfftk>=26.12.21",
+    "buscolite>=26.12.21",
+    "gapmm2>=26.12.21",
     "pyhmmer>=0.12.0",
     "pyfastx>=2.0.0",
     "requests",

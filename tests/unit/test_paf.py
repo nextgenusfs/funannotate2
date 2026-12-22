@@ -127,13 +127,12 @@ class TestPAF:
         # Should have 1 exon
         assert len(exons) == 1
 
-        # Exon should start at 1001 and end at 1107 (1001 + 50 + 4 + 10 + 3 + 40 - 1)
-        # The actual implementation calculates the end position differently
-        assert exons[0] == (1001, 1107)
+        # Exon should start at 1001 and end at 1104 (ref advances by 50 + 4 (-atgc) + 10 + 40 = 104)
+        assert exons[0] == (1001, 1104)
 
-        # Query coordinates should match
+        # Query coordinates advance by 50 + 10 + 3 (+cta) + 40 = 103
         assert len(query) == 1
-        assert query[0] == (0, 100)
+        assert query[0] == (0, 103)
 
         # No splice sites, so proper_splice should be True
         assert proper_splice is True
@@ -228,15 +227,14 @@ class TestPAF:
             temp_fasta_name = temp_fasta.name
 
         try:
-            # Parse the PAF file with default min_mapq (2)
+            # Parse the PAF file with default min_mapq (2): mapq=1 entry is filtered out
             result = paf2dict(temp_paf_name, temp_fasta_name)
 
             # Check the result
             assert isinstance(result, dict)
-            # The actual implementation includes both entries regardless of mapping quality
-            assert len(result) == 2  # Both entries are included
+            assert len(result) == 1
             assert "OPO1_006208-T1" in result
-            assert "OPO1_006778-T1" in result
+            assert "OPO1_006778-T1" not in result
 
             # Parse the PAF file with min_mapq=0
             result = paf2dict(temp_paf_name, temp_fasta_name, min_mapq=0)

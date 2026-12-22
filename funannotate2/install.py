@@ -5,8 +5,10 @@ import json
 import os
 import subprocess
 import sys
+import re
 import xml.etree.cElementTree as cElementTree
 from urllib.request import urlopen
+from email.utils import parsedate_to_datetime
 
 import pyhmmer
 import requests
@@ -15,6 +17,21 @@ from .config import env
 from .fastx import countfasta
 from .log import finishLogging, startLogging, system_info
 from .utilities import checkfile, download, load_json
+
+VALID_AA_RE = re.compile(r"^[ACDEFGHIKLMNPQRSTVWYBXZJUO*]+$", re.IGNORECASE)
+
+
+def get_remote_last_modified(url, timeout=10):
+    """Return 'YYYY-MM-DD' from the HTTP Last-Modified header, or None."""
+    try:
+        r = requests.head(url, allow_redirects=True, timeout=timeout)
+        r.raise_for_status()
+        lm = r.headers.get("Last-Modified")
+        if lm:
+            return parsedate_to_datetime(lm).strftime("%Y-%m-%d")
+    except Exception:
+        pass
+    return None
 
 
 def install(args):
@@ -77,7 +94,9 @@ def install(args):
             for db_name, db_info in dbinfo.items():
                 display_info[db_name] = db_info.copy()
                 if "db" in display_info[db_name]:
-                    display_info[db_name]["db"] = os.path.basename(display_info[db_name]["db"])
+                    display_info[db_name]["db"] = os.path.basename(
+                        display_info[db_name]["db"]
+                    )
 
             # Print as formatted JSON
             logger.info("Currently installed databases:")
@@ -121,8 +140,12 @@ def install(args):
             ).text
         )["downloads"]
     except:  # noqa: E722
-        logger.error("Unable to download links from GitHub, using local copy from funannotate2")
-        DBURL = load_json(os.path.join(os.path.dirname(__file__), "downloads_v2.json"))["downloads"]
+        logger.error(
+            "Unable to download links from GitHub, using local copy from funannotate2"
+        )
+        DBURL = load_json(os.path.join(os.path.dirname(__file__), "downloads_v2.json"))[
+            "downloads"
+        ]
     logger.info(json.dumps(DBURL, indent=2))
 
     # let user know what you are doing
@@ -130,7 +153,9 @@ def install(args):
         if args.update is True:
             logger.info("Checking for newer versions of database files")
     else:
-        logger.info("--force option is passed, will re-download all database and re-format")
+        logger.info(
+            "--force option is passed, will re-download all database and re-format"
+        )
 
     # now go through installdbs and download/update/etc
     for x in db2install:
@@ -460,29 +485,65 @@ def meropsDB(wget=False):
             os.remove(x)
     # get md5 remote to store so update works properly
     md5 = calcmd5remote(DBURL.get("merops"))
+    release_date = (
+        get_remote_last_modified(DBURL.get("merops"))
+        or datetime.date.today().isoformat()
+    )
     # download here
     download(DBURL.get("merops"), fasta, wget=wget)
-    # reformat fasta headers
-    with open(filtered, "w") as filtout:
-        with io.open(fasta, encoding="utf8", errors="ignore") as infile:
-            for line in infile:
-                if line.startswith(">"):
-                    line = line.rstrip()
-                    ID = line.split()[0]
-                    family = line.split("#")[1]
-                    filtout.write("{:} {:}\n".format(ID, family))
-                else:
-                    filtout.write(line)
+
+    # reformat fasta headers and drop malformed sequences
+    skipped = []
+    with (
+        open(filtered, "w") as filtout,
+        open(fasta, encoding="utf8", errors="ignore") as infile,
+    ):
+        header = None
+        seq_parts = []
+
+        def write_record(hdr, parts):
+            if hdr is None:
+                return
+            seq = "".join(parts)
+            if not seq or not VALID_AA_RE.match(seq):
+                skipped.append(hdr.split()[0].lstrip(">"))
+                return
+            filtout.write(f"{hdr}\n{seq}\n")
+
+        for line in infile:
+            if line.startswith(">"):
+                write_record(header, seq_parts)
+                line = line.rstrip()
+                if "#" not in line:
+                    skipped.append(line.split()[0].lstrip(">"))
+                    header = None
+                    seq_parts = []
+                    continue
+                ID = line.split()[0]
+                family = line.split("#")[1]
+                header = f"{ID} {family}"
+                seq_parts = []
+            else:
+                cleaned = line.strip()
+                if cleaned:
+                    seq_parts.append(cleaned)
+        # flush the final record
+        write_record(header, seq_parts)
+
+    if skipped:
+        logger.warning(
+            f"Skipped {len(skipped)} malformed MEROPS record(s): {', '.join(skipped)}"
+        )
+
     cmd = ["diamond", "makedb", "--in", "merops.formatted.fa", "--db", "merops"]
     logger.info(f"Building diamond database: {' '.join(cmd)}")
-    subprocess.call(cmd, cwd=os.path.join(env["FUNANNOTATE2_DB"]))
-    # runSubprocess(cmd, os.path.join(env['FUNANNOTATE2_DB']), logger)
+    subprocess.check_call(cmd, cwd=os.path.join(env["FUNANNOTATE2_DB"]))
     num_records = countfasta(filtered)
     return {
         "type": "diamond",
         "db": database,
-        "version": "12.5",
-        "date": "2023-01-19",
+        "version": release_date,
+        "date": release_date,
         "n_records": num_records,
         "md5": md5,
     }
@@ -511,9 +572,9 @@ def uniprotDB(wget=False):
         for line in infile:
             if line.startswith("UniProtKB/Swiss-Prot Release"):
                 rest, datepart = line.split(" of ")
-                unidate = datetime.datetime.strptime(datepart.rstrip(), "%d-%b-%Y").strftime(
-                    "%Y-%m-%d"
-                )
+                unidate = datetime.datetime.strptime(
+                    datepart.rstrip(), "%d-%b-%Y"
+                ).strftime("%Y-%m-%d")
                 univers = rest.split(" ")[-1]
     # build diamond database
     cmd = ["diamond", "makedb", "--in", "uniprot_sprot.fasta", "--db", "uniprot"]
@@ -543,20 +604,23 @@ def dbCANDB(wget=False):
     md5 = calcmd5remote(DBURL.get("dbCAN"))
     # download data
     download(DBURL.get("dbCAN"), hmm, wget=wget)
-    
+
     # Try to copy familyinfo and versionfile from local package resources, fallback to download
     local_resources_dir = os.path.join(os.path.dirname(__file__), "resources")
     local_fam = os.path.join(local_resources_dir, "dbCAN-fam-HMMs.txt")
     local_changelog = os.path.join(local_resources_dir, "dbCAN.changelog.txt")
-    
+
     if os.path.exists(local_fam) and os.path.exists(local_changelog):
         import shutil
+
         try:
             shutil.copy(local_fam, familyinfo)
             shutil.copy(local_changelog, versionfile)
             logger.info("Copied dbCAN metadata files from package resources")
         except Exception as e:
-            logger.warning(f"Could not copy local metadata resources ({e}), falling back to download")
+            logger.warning(
+                f"Could not copy local metadata resources ({e}), falling back to download"
+            )
             download(DBURL.get("dbCAN-tsv"), familyinfo, wget=wget)
             download(DBURL.get("dbCAN-log"), versionfile, wget=wget)
     else:
@@ -595,12 +659,16 @@ def pfamDB(wget=False):
     download(DBURL.get("pfam"), hmm + ".gz", wget=wget)
     download(DBURL.get("pfam-tsv"), familyinfo + ".gz", wget=wget)
     download(DBURL.get("pfam-log"), versionfile + ".gz", wget=wget)
-    subprocess.call(["gunzip", "-f", "Pfam-A.hmm.gz"], cwd=os.path.join(env["FUNANNOTATE2_DB"]))
+    subprocess.call(
+        ["gunzip", "-f", "Pfam-A.hmm.gz"], cwd=os.path.join(env["FUNANNOTATE2_DB"])
+    )
     subprocess.call(
         ["gunzip", "-f", "Pfam-A.clans.tsv.gz"],
         cwd=os.path.join(env["FUNANNOTATE2_DB"]),
     )
-    subprocess.call(["gunzip", "-f", "Pfam.version.gz"], cwd=os.path.join(env["FUNANNOTATE2_DB"]))
+    subprocess.call(
+        ["gunzip", "-f", "Pfam.version.gz"], cwd=os.path.join(env["FUNANNOTATE2_DB"])
+    )
     num_records = 0
     pfamdate = ""
     pfamvers = ""
@@ -720,7 +788,9 @@ def interproDB(wget=False):
     md5 = calcmd5remote(DBURL.get("interpro-tsv"))
     download(DBURL.get("interpro"), iprXML + ".gz", wget=wget)
     download(DBURL.get("interpro-tsv"), iprTSV, wget=wget)
-    subprocess.call(["gunzip", "-f", "interpro.xml.gz"], cwd=os.path.join(env["FUNANNOTATE2_DB"]))
+    subprocess.call(
+        ["gunzip", "-f", "interpro.xml.gz"], cwd=os.path.join(env["FUNANNOTATE2_DB"])
+    )
     num_records = ""
     version = ""
     iprdate = ""
