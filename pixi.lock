@@ -44,7 +44,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/exceptiongroup-1.3.1-pyhd8ed1ab_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/flatbuffers-23.5.26-h59595ed_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/frozenlist-1.7.0-py311h52bc045_0.conda
-      - conda: https://conda.anaconda.org/bioconda/noarch/gapmm2-26.5.22-pyhdfd78af_0.conda
+      - conda: https://conda.anaconda.org/bioconda/noarch/gapmm2-26.12.21-pyhdfd78af_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/gast-0.7.0-pyhd8ed1ab_0.conda
       - conda: https://conda.anaconda.org/bioconda/linux-64/gb-io-0.4.0-py311h5e00ca1_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/giflib-5.2.2-hd590300_0.conda
@@ -169,9 +169,9 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/zstd-1.5.7-hb78ec9c_6.conda
       - pypi: https://files.pythonhosted.org/packages/2c/2f/51d27f44689aa1ee000bb145811570002d420c7dfa0b153a992c28e0e297/annorefine-2026.2.22-cp311-cp311-manylinux_2_28_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/15/12/7f9edf5a5a547ce0421e8f120c157b3602eabb12147ffea95eefbd55a94e/archspec-0.2.6-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/1e/6a/c4578014b6e73f307517fdecc9857140d403fe25a8473798931d003da6d2/buscolite-26.6.21-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/1b/02/63e2a6af45ed30217d078a096d9300782bb14ca172cb7a625f240f73b9e9/buscolite-26.12.21-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b1/89/2e3f29c41cb86273dcd8f3ec2df5b4e87ae0d554cbb268ae7c3092940cae/funannotate2_addons-26.3.7-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/3d/cb/d0d829646b9ee685898d3c35712a43458af6f80f74e1bc632c1a4178af01/gfftk-26.5.22-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/c1/22/998ba073429b3e8f7fbf0b188488d7dcf0c2cd5b56b463fa3da4cbb18d50/gfftk-26.12.21-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/31/f8/65d52c1383a1832761f80bad6206de6e9e675adb67aaa8673cc709fe84c2/helixerlite-25.5.27-cp311-cp311-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
       - pypi: https://files.pythonhosted.org/packages/7b/91/984aca2ec129e2757d1e4e3c81c3fcda9d0f85b74670a094cc443d9ee949/joblib-1.5.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9f/a0/b1266b0d852d10ac8339540d09fb90e38c198b6a2bcdeb3a881338d4a8fc/keras-layer-normalization-0.16.0.tar.gz
@@ -219,7 +219,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/exceptiongroup-1.3.1-pyhd8ed1ab_0.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/flatbuffers-23.5.26-h13dd4ca_1.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/frozenlist-1.7.0-py311h8740443_0.conda
-      - conda: https://conda.anaconda.org/bioconda/noarch/gapmm2-26.5.22-pyhdfd78af_0.conda
+      - conda: https://conda.anaconda.org/bioconda/noarch/gapmm2-26.12.21-pyhdfd78af_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/gast-0.7.0-pyhd8ed1ab_0.conda
       - conda: https://conda.anaconda.org/bioconda/osx-arm64/gb-io-0.4.0-py311h6d69d58_0.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/giflib-5.2.2-h93a5062_0.conda
@@ -332,9 +332,9 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.5.7-hbf9d68e_6.conda
       - pypi: https://files.pythonhosted.org/packages/ad/82/7d12e63dfa9d2db71167c270a1fafa7292ce444fb0398afbcfaa57482c01/annorefine-2026.2.22-cp311-cp311-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/15/12/7f9edf5a5a547ce0421e8f120c157b3602eabb12147ffea95eefbd55a94e/archspec-0.2.6-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/1e/6a/c4578014b6e73f307517fdecc9857140d403fe25a8473798931d003da6d2/buscolite-26.6.21-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/1b/02/63e2a6af45ed30217d078a096d9300782bb14ca172cb7a625f240f73b9e9/buscolite-26.12.21-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/b1/89/2e3f29c41cb86273dcd8f3ec2df5b4e87ae0d554cbb268ae7c3092940cae/funannotate2_addons-26.3.7-py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/3d/cb/d0d829646b9ee685898d3c35712a43458af6f80f74e1bc632c1a4178af01/gfftk-26.5.22-py3-none-any.whl
+      - pypi: https://files.pythonhosted.org/packages/c1/22/998ba073429b3e8f7fbf0b188488d7dcf0c2cd5b56b463fa3da4cbb18d50/gfftk-26.12.21-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/51/02/79a58cfc45dd2fdc4747fbdb63304920faa095e456391e182972993ab075/helixerlite-25.5.27-cp311-cp311-macosx_11_0_arm64.whl
       - pypi: https://files.pythonhosted.org/packages/7b/91/984aca2ec129e2757d1e4e3c81c3fcda9d0f85b74670a094cc443d9ee949/joblib-1.5.3-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/9f/a0/b1266b0d852d10ac8339540d09fb90e38c198b6a2bcdeb3a881338d4a8fc/keras-layer-normalization-0.16.0.tar.gz
@@ -808,10 +808,10 @@ packages:
   - pkg:pypi/brotli?source=hash-mapping
   size: 359588
   timestamp: 1764018467340
-- pypi: https://files.pythonhosted.org/packages/1e/6a/c4578014b6e73f307517fdecc9857140d403fe25a8473798931d003da6d2/buscolite-26.6.21-py3-none-any.whl
+- pypi: https://files.pythonhosted.org/packages/1b/02/63e2a6af45ed30217d078a096d9300782bb14ca172cb7a625f240f73b9e9/buscolite-26.12.21-py3-none-any.whl
   name: buscolite
-  version: 26.6.21
-  sha256: b878d94b05ef26d90e5dd62098599769361096d74019e6a3d744e4ebf1df5019
+  version: 26.12.21
+  sha256: d39caf2c068f639f9937d753bbb3cc746ef4d34bf5522b96fdc5877ba1b52559
   requires_dist:
   - natsort
   - packaging
@@ -1098,15 +1098,15 @@ packages:
   timestamp: 1752167450180
 - pypi: ./
   name: funannotate2
-  version: 26.6.21
-  sha256: 39dee6215506c2b53e81b975db4e450f99785bd4c1c0a84ce0be4762c8338189
+  version: 26.12.21
+  sha256: ea01101c39effd021cbc1cf65577bd9bd0fc8ad587f155a08fbab11ea394a402
   requires_dist:
   - natsort
   - numpy
   - mappy
-  - gfftk>=26.5.22
-  - buscolite>=26.6.21
-  - gapmm2>=26.5.22
+  - gfftk>=26.12.21
+  - buscolite>=26.12.21
+  - gapmm2>=26.12.21
   - pyhmmer>=0.12.0
   - pyfastx>=2.0.0
   - requests
@@ -1130,9 +1130,9 @@ packages:
   - pytest-cov>=4.0.0 ; extra == 'dev'
   - pytest>=7.0.0 ; extra == 'dev'
   requires_python: '>=3.7.0'
-- conda: https://conda.anaconda.org/bioconda/noarch/gapmm2-26.5.22-pyhdfd78af_0.conda
-  sha256: d3d4745e45157befc6ed9d7263c53356937d70450de9f16e0072ac2a29634033
-  md5: 93373ff3567d14a0819df231df0da7f7
+- conda: https://conda.anaconda.org/bioconda/noarch/gapmm2-26.12.21-pyhdfd78af_0.conda
+  sha256: ac591b6c993e4e4af70c6995245b1eaf5fe1d10ed9dc40b51b2f7b4d9e700f7f
+  md5: 4f0add3996cee9ac7c79ec87a487f924
   depends:
   - mappy
   - natsort
@@ -1142,8 +1142,8 @@ packages:
   license_family: BSD
   purls:
   - pkg:pypi/gapmm2?source=hash-mapping
-  size: 24769
-  timestamp: 1779521119590
+  size: 26683
+  timestamp: 1797981724917
 - conda: https://conda.anaconda.org/conda-forge/noarch/gast-0.7.0-pyhd8ed1ab_0.conda
   sha256: 587a0e2606026716760af58e5d7c15ea02a848bd076a324946798be29d0229db
   md5: 377a825d91b5d6fcc0e6cdb98bbe9799
@@ -1185,10 +1185,10 @@ packages:
   - pkg:pypi/gb-io?source=hash-mapping
   size: 433254
   timestamp: 1771849677990
-- pypi: https://files.pythonhosted.org/packages/3d/cb/d0d829646b9ee685898d3c35712a43458af6f80f74e1bc632c1a4178af01/gfftk-26.5.22-py3-none-any.whl
+- pypi: https://files.pythonhosted.org/packages/c1/22/998ba073429b3e8f7fbf0b188488d7dcf0c2cd5b56b463fa3da4cbb18d50/gfftk-26.12.21-py3-none-any.whl
   name: gfftk
-  version: 26.5.22
-  sha256: 721e4d8a5c28831707a5fcce0a7c580e6fc9096a3882fe0d29ffd5661440d199
+  version: 26.12.21
+  sha256: a15a38ded7d4e3ad1c05ed0fc3f512cba4f9f808d7e265a25b939369a0cadc6b
   requires_dist:
   - gb-io>=0.3.2
   - natsort
