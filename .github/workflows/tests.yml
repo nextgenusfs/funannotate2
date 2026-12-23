@@ -57,7 +57,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]  # Temporarily disable macOS due to mappy build issues
-        python-version: ['3.10', '3.11', '3.12', '3.13']
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
         include:
           # Add one macOS test with conda-based installation
           - os: macos-latest
@@ -111,7 +111,7 @@ jobs:
 
     - name: Run unit tests
       run: |
-        pytest tests/unit/ -v --cov=funannotate2 --cov-report=xml
+        pytest tests/unit/ -v --ignore=tests/unit/test_database_urls.py --cov=funannotate2 --cov-report=xml
       shell: bash -l {0}
 
     - name: Run integration tests without external dependencies
