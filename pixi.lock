@@ -1099,7 +1099,7 @@ packages:
 - pypi: ./
   name: funannotate2
   version: 26.6.21
-  sha256: 5f4ab893b264f7f8fd3cfde73ae52cff0cfbab49f2bec1f8e3c78dcc6ff6ef33
+  sha256: 39dee6215506c2b53e81b975db4e450f99785bd4c1c0a84ce0be4762c8338189
   requires_dist:
   - natsort
   - numpy
