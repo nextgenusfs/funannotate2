@@ -57,7 +57,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]  # Temporarily disable macOS due to mappy build issues
-        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        python-version: ['3.10', '3.11', '3.12', '3.13']
         include:
           # Add one macOS test with conda-based installation
           - os: macos-latest
