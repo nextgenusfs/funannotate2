@@ -34,17 +34,22 @@ def split_evidence_and_genes(gff, fasta, evidence, genes, gff_format="alignment"
     g = {}
     gseen = set()
     for k, v in aligns.items():
-        if "mRNA" in v["type"]:
-            if (
-                False in v["partialStart"]
-                and False in v["partialStop"]
-                and v["pseudo"] is False
-            ):
-                # we don't want multiple of the same gene model
-                unique_str = f"{v['contig']}_{v['strand']}_{v['location'][0]}_{v['location'][1]}_{len(v['CDS'][0])}"
-                if unique_str not in gseen:
+        if "mRNA" in v.get("type", ()) and v.get("pseudo") is False:
+            cds_list = v.get("CDS") or []
+            if not cds_list or not cds_list[0]:
+                continue
+            partial_start = v.get("partialStart") or []
+            partial_stop = v.get("partialStop") or []
+            has_complete_isoform = any(
+                (s is False and e is False)
+                for s, e in zip(partial_start, partial_stop)
+            )
+            if has_complete_isoform:
+                # Deduplicate by exact CDS exon coordinates so distinct splice isoforms are kept
+                unique_key = (v["contig"], v["strand"], tuple(cds_list[0]))
+                if unique_key not in gseen:
                     g[k] = v
-                    gseen.add(unique_str)
+                    gseen.add(unique_key)
     # now we can write these to files
     if gff_format == "miniprot":
         new_source = "miniprot-gene"
@@ -144,7 +149,7 @@ def align_proteins(
     # generate evidence alignments and then parse any full length models
     if tmpdir is None:
         tmpdir = tempfile.gettempdir()
-    mini_tmp = os.path.join(tmpdir, f"{uuid.uuid1()}.miniprot.out")
+    mini_tmp = os.path.join(tmpdir, f"{uuid.uuid4()}.miniprot.out")
     # miniprot --outn=4 --gff-only -t 8 valid_contigs.fasta /usr/local/share/funannotate/uniprot_sprot.fasta > uniprot.mini.gff3
     log.info("Aligning protein evidence to the genome assembly with miniprot")
     cmd = [
@@ -195,18 +200,25 @@ def align_mito(query, cpus=1, min_cov=0.65, min_qual=50, debug=False):
     # align genome against refseq mitochondrial database to find putative mitochondrial contigs
     d = {}
     f = {}
-    mito_db = os.path.join(env["FUNANNOTATE2_DB"], "mito.mmi")
-    cmd = [
-        "minimap2",
-        "-t",
-        str(cpus),
-        os.path.abspath(mito_db),
-        os.path.abspath(query),
-    ]
+    db_dir = os.environ.get("FUNANNOTATE2_DB") or env.get("FUNANNOTATE2_DB")
+    if not isinstance(db_dir, str) or not db_dir:
+        return None, d
+    mito_db = os.path.join(db_dir, "mito.mmi")
     if checkfile(mito_db):
+        cmd = [
+            "minimap2",
+            "-t",
+            str(cpus),
+            os.path.abspath(mito_db),
+            os.path.abspath(query),
+        ]
         for line in execute(cmd):
             line = line.strip()
+            if not line:
+                continue
             data = line.split("\t")
+            if len(data) < 12:
+                continue
             if int(data[11]) >= min_qual:
                 if data[0] not in d:
                     d[data[0]] = {
@@ -224,6 +236,8 @@ def align_mito(query, cpus=1, min_cov=0.65, min_qual=50, debug=False):
                         )
         # now we can go through each data set and calc coverage
         for contig, results in d.items():
+            if results["length"] <= 0:
+                continue
             r = {}
             for hit, coords in results["alignments"].items():
                 align_cov = 0

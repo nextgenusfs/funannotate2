@@ -4,7 +4,9 @@ import os
 import shutil
 import sys
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
+import pyfastx
 from buscolite.busco import runbusco
 from gfftk.consensus import generate_consensus
 from gfftk.convert import _dict2proteins, _dict2transcripts, gff2tbl, tbl2gbff
@@ -14,6 +16,7 @@ from gfftk.utils import check_file_type
 from natsort import natsorted
 
 from .abinitio import (
+    collect_genemark_intron_hints_from_alignments,
     evidence2hints,
     run_augustus,
     run_genemark,
@@ -24,7 +27,6 @@ from .abinitio import (
 from .align import align_mito, align_proteins, align_transcripts
 from .config import env
 from .database import fetch_pretrained_species
-from .utilities import filter_and_write_gff3
 from .fastx import (
     analyzeAssembly,
     annotate_fasta,
@@ -41,6 +43,7 @@ from .utilities import (
     create_tmpdir,
     ensure_busco_lineage,
     file_sha256,
+    filter_and_write_gff3,
     find_files,
     lookup_taxonomy,
     naming_slug,
@@ -51,6 +54,50 @@ from .utilities import (
     write_consensus_weights,
     write_utr_refinement_record,
 )
+
+
+def _split_fasta_to_dir(fasta_path, out_dir):
+    """Split a FASTA file into per-contig files inside out_dir (no .fxi created)."""
+    os.makedirs(out_dir, exist_ok=True)
+    split_contigs = []
+    for title, seq in pyfastx.Fasta(fasta_path, build_index=False):
+        safe_name = os.path.basename(title).replace("/", "_")
+        outname = os.path.join(out_dir, f"{safe_name}.fasta")
+        with open(outname, "w") as outfile:
+            outfile.write(f">{title}\n")
+            for i in range(0, len(seq), 80):
+                outfile.write(seq[i : i + 80] + "\n")
+        split_contigs.append(outname)
+    return split_contigs
+
+
+def _write_sorted_hints(contigs, tmp_dir, suffix, output_path, logger, label="Hints"):
+    """Concatenate per-contig hint files sorted by (contig, start) into output_path."""
+    all_hints = []
+    for contig in contigs:
+        contig_name = os.path.basename(contig)
+        hint_path = os.path.join(tmp_dir, f"{contig_name}{suffix}")
+        if os.path.isfile(hint_path):
+            with open(hint_path, "r") as infile:
+                for line in infile:
+                    if not line.startswith("#"):
+                        all_hints.append(line.rstrip("\r\n"))
+
+    def _sort_key(line):
+        parts = line.split("\t")
+        if len(parts) >= 4:
+            try:
+                start = int(parts[3])
+            except ValueError:
+                start = 0
+            return (parts[0], start)
+        return (line, 0)
+
+    all_hints.sort(key=_sort_key)
+    with open(output_path, "w") as outfile:
+        for hint in all_hints:
+            outfile.write(hint + "\n")
+    logger.info(f"{label} saved to: {output_path}")
 
 
 def predict(args):
@@ -72,29 +119,32 @@ def predict(args):
     # parse the inputs, need to do this here
     params = None
     if args.input_dir:  # then can parse some stuff
-        if not args.params:
-            param_files = find_files(
-                os.path.join(args.input_dir, "train_results"), ".params.json"
-            )
-            if len(param_files) == 1:
-                args.params = os.path.abspath(param_files[0])
-                with open(args.params, "r") as infile:
-                    params = json.load(infile)
-            else:
-                sys.stderr.write(
-                    f"WARNING: unable to find params file in {os.path.join(args.input_dir, 'train_results')}\n{os.listdir(os.path.join(args.input_dir, 'train_results'))}"
+        train_results_dir = os.path.join(args.input_dir, "train_results")
+        if os.path.isdir(train_results_dir):
+            if not args.params:
+                param_files = find_files(train_results_dir, ".params.json")
+                if len(param_files) == 1:
+                    args.params = os.path.abspath(param_files[0])
+                    with open(args.params, "r") as infile:
+                        params = json.load(infile)
+                else:
+                    sys.stderr.write(
+                        f"WARNING: unable to find params file in {train_results_dir}\n{os.listdir(train_results_dir)}\n"
+                    )
+            if not args.fasta:
+                fasta_files = find_files(
+                    train_results_dir,
+                    (".fna", ".fa", ".fasta", ".fna.gz", ".fa.gz", ".fasta.gz"),
                 )
-        if not args.species:  # load from params file
-            args.species = params.get("species")
+                if len(fasta_files) == 1:
+                    args.fasta = os.path.abspath(fasta_files[0])
+        else:
+            sys.stderr.write(
+                f"WARNING: train_results directory not found in {args.input_dir}\n"
+            )
         if not args.out:
             args.out = args.input_dir
-        if not args.fasta:
-            fasta_files = find_files(
-                os.path.join(args.input_dir, "train_results"),
-                (".fna", ".fa", ".fasta", ".fna.gz", ".fa.gz", ".fasta.gz"),
-            )
-            if len(fasta_files) == 1:
-                args.fasta = os.path.abspath(fasta_files[0])
+
     # check if pre-trained is passed, if so then overwrite any auto globbed data
     if args.params:
         if os.path.isfile(args.params):
@@ -104,11 +154,15 @@ def predict(args):
             all_pretrained = fetch_pretrained_species()
             if args.params not in all_pretrained:
                 sys.stderr.write(
-                    "ERROR: --pretrained-species is not in the database. To see valid species: funannotate2 species"
+                    "ERROR: --params/--pretrained species is not in the database. To see valid species: funannotate2 species\n"
                 )
                 raise SystemExit(1)
             else:
                 params = all_pretrained.get(args.params)
+
+    # Now that params is resolved (from --input-dir or --params), backfill --species
+    if not args.species and isinstance(params, dict):
+        args.species = params.get("species")
 
     # now check arguments
     if not args.out:
@@ -158,11 +212,6 @@ def predict(args):
             f'Parsed data from --input-dir {args.input_dir}\n  --fasta {args.fasta}\n  --species "{args.species}"\n  --params {args.params}\n  --out {args.out}'
         )
 
-    # check dependencies, log to logfile
-    if params is None:
-        if os.path.isfile(args.params):
-            with open(args.params, "r") as infile:
-                params = json.load(infile)
     # Handle skipped predictors
     if hasattr(args, "skip_predictors") and args.skip_predictors:
         skipped_predictors = []
@@ -175,23 +224,38 @@ def predict(args):
             logger.info(
                 f"Skipping ab initio predictors: {', '.join(skipped_predictors)}"
             )
-
-        remaining_predictors = list(params["abinitio"].keys())
-        if not remaining_predictors:
-            logger.critical(
-                "All ab initio predictors have been skipped. At least one predictor is required."
-            )
-            raise SystemExit(1)
-
-        logger.info(f"Using ab initio predictors: {', '.join(remaining_predictors)}")
     else:
         logger.info(
             f"Loaded training params for {params['name']}: {list(params['abinitio'].keys())}"
         )
 
-    # create a tmpdir for some files
+    # Warn and drop genemark if gmhmme3 binary is unavailable
+    if "genemark" in params["abinitio"] and not which_path("gmhmme3"):
+        logger.warning(
+            "GeneMark model is present in params, but gmhmme3 was not found in PATH; skipping genemark."
+        )
+        del params["abinitio"]["genemark"]
+
+    remaining_predictors = list(params["abinitio"].keys())
+    if not remaining_predictors:
+        logger.critical(
+            "All ab initio predictors have been skipped or are unavailable. At least one predictor is required."
+        )
+        raise SystemExit(1)
+    if hasattr(args, "skip_predictors") and args.skip_predictors:
+        logger.info(f"Using ab initio predictors: {', '.join(remaining_predictors)}")
+
+    # create a tmpdir for intermediate files (cleaned up in finally below)
     tmp_dir = create_tmpdir(args.tmpdir, base="predict")
     logger.info(f"temporary files located in: {tmp_dir}")
+    try:
+        return _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp_dir)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        finishLogging(log, vars(sys.modules[__name__])["__name__"])
+
+
+def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp_dir):
 
     # load genome and do some QC checks
     logger.info(
@@ -202,6 +266,7 @@ def predict(args):
         logger.warning(
             "Mitochondrial refseq database is not installed, unable to filter contigs"
         )
+        mito_contigs = {}
     if mito_contigs:
         logger.info(
             f"Separating {len(mito_contigs)} mitochondrial contig(s) from the nuclear genome, will recombine at the end of predict\n{mito_contigs}"
@@ -224,22 +289,28 @@ def predict(args):
         maskedRegions,
         asmGaps,
         header_max=args.header_length,
-        split=tmp_dir,
+        split=False,
         cpus=args.cpus,
     )
-    if len(bad_names) > 0:
-        bad_string = ", ".join(bad_names)
+    # Validate original headers (not only simplified contig_N names)
+    bad_orig_names = [
+        orig for orig in contig_name_map.values() if len(orig) > args.header_length
+    ] + [m for m in mito_contigs.keys() if len(m) > args.header_length]
+    all_bad_names = bad_orig_names if bad_orig_names else bad_names
+    if len(all_bad_names) > 0:
+        bad_string = ", ".join(all_bad_names)
         logger.critical(
-            f"{len(bad_names)} contigs have headers that are longer than maximum of {args.header_length} characters\n{bad_string}"
+            f"{len(all_bad_names)} contigs have headers that are longer than maximum of {args.header_length} characters\n{bad_string}"
         )
         raise SystemExit(1)
     if len(nuc_errors) > 0:
-        bad_string = ""
-        for x in nuc_errors:
-            bad_string += f"{x[0]}: {x[1]}, "
+        bad_string = ", ".join(f"{x[0]}: {x[1]}" for x in nuc_errors)
         logger.critical(
             f"{len(nuc_errors)} contigs contain non-IUPAC characters\n{bad_string}"
         )
+        raise SystemExit(1)
+    if stats["n_contigs"] == 0:
+        logger.critical("No nuclear contigs remaining in assembly after filtering")
         raise SystemExit(1)
 
     # if no softmasking done, interject and do it with pytantan
@@ -247,23 +318,26 @@ def predict(args):
         logger.warning(
             "Genome assembly is not softmasked, running pytantan to quickly softmask repeats"
         )
-        os.rename(GenomeFasta, GenomeFasta + ".original")
+        orig_backup = GenomeFasta + ".original"
+        os.rename(GenomeFasta, orig_backup)
         try:
-            softmask_fasta(GenomeFasta + ".original", GenomeFasta)
+            softmask_fasta(orig_backup, GenomeFasta)
         except (RuntimeError, ImportError) as e:
-            os.rename(GenomeFasta + ".original", GenomeFasta)
+            os.rename(orig_backup, GenomeFasta)
             logger.critical(
                 f"Softmasking with pytantan failed: {e}\n"
                 "Pre-softmask the assembly with an external repeat masker "
                 "(e.g. tantan, RepeatMasker, or red) and rerun."
             )
             raise SystemExit(1)
+        if os.path.exists(orig_backup):
+            os.remove(orig_backup)
         stats, bad_names, nuc_errors, contigs = analyzeAssembly(
             GenomeFasta,
             maskedRegions,
             asmGaps,
             header_max=args.header_length,
-            split=tmp_dir,
+            split=False,
             cpus=args.cpus,
         )
 
@@ -277,7 +351,8 @@ def predict(args):
         prev_tran_sha = file_sha256(Transcripts) if checkfile(Transcripts) else None
         n_transcripts, tot_transcripts = mergefasta(args.transcripts, Transcripts)
         logger.info(
-            f"Parsed {n_transcripts} [out of {tot_transcripts}] transcripts to align for evidence, derived from:\n{'/n'.join(args.transcripts)}"
+            f"Parsed {n_transcripts} [out of {tot_transcripts}] transcripts to align for evidence, derived from:\n"
+            + "\n".join(args.transcripts)
         )
         if prev_tran_sha is not None and prev_tran_sha != file_sha256(Transcripts):
             logger.info(
@@ -303,21 +378,25 @@ def predict(args):
     ProtGenes = os.path.join(misc_dir, "predictions.miniprot-gene.gff3")
     Proteins = os.path.join(misc_dir, "proteins.to.align.fasta")
     # use funannotate db as default else add to
-    uniprot_db = os.path.abspath(
-        os.path.join(env.get("FUNANNOTATE2_DB"), "uniprot_sprot.fasta")
+    db_dir = os.environ.get("FUNANNOTATE2_DB") or env.get("FUNANNOTATE2_DB")
+    uniprot_db = (
+        os.path.abspath(os.path.join(db_dir, "uniprot_sprot.fasta"))
+        if isinstance(db_dir, str) and db_dir
+        else None
     )
     # get full paths to inputs
     if args.proteins:
         args.proteins = [os.path.abspath(x) for x in args.proteins]
     else:
         args.proteins = []
-    if checkfile(uniprot_db) and uniprot_db not in args.proteins:
+    if uniprot_db and checkfile(uniprot_db) and uniprot_db not in args.proteins:
         args.proteins.append(uniprot_db)
     # merge and dereplicate
     prev_prot_sha = file_sha256(Proteins) if checkfile(Proteins) else None
     n_prots, tot_prots = mergefasta(args.proteins, Proteins)
     logger.info(
-        f"Parsed {n_prots} [out of {tot_prots}] proteins to align for evidence, derived from:\n{'/n'.join(args.proteins)}"
+        f"Parsed {n_prots} [out of {tot_prots}] proteins to align for evidence, derived from:\n"
+        + "\n".join(args.proteins)
     )
     if prev_prot_sha is not None and prev_prot_sha != file_sha256(Proteins):
         logger.info("Protein evidence changed, removing stale protein alignments")
@@ -369,6 +448,9 @@ def predict(args):
             ab_files_missing.append(ab)
 
     if len(ab_files_missing) > 0:  # all or nothing for now
+        # Split contigs only when ab initio prediction actually needs to run
+        contigs = _split_fasta_to_dir(GenomeFasta, tmp_dir)
+
         # Generate hints from BAM if provided
         bam_hints_files = {}
         bam_stats = {
@@ -388,40 +470,38 @@ def predict(args):
             try:
                 import annorefine
 
-                # Generate BAM hints for each contig
-                for contig in contigs:
-                    contig_name = os.path.basename(contig)
-                    original_contig_name = contig_name_map.get(
-                        contig_name.replace(".fasta", "")
-                    )
-                    bam_hints_file = os.path.join(
-                        tmp_dir, f"{contig_name}.bam_hints.gff"
-                    )
-
-                    # Use annorefine to convert BAM to hints for this contig
-                    result = annorefine.bam2hints(
+                def _run_bam_contig(contig_path):
+                    c_name = os.path.basename(contig_path)
+                    c_stem = c_name[:-6] if c_name.endswith(".fasta") else os.path.splitext(c_name)[0]
+                    orig_name = contig_name_map.get(c_stem)
+                    out_file = os.path.join(tmp_dir, f"{c_name}.bam_hints.gff")
+                    annorefine.bam2hints(
                         bam_file=args.bam,
-                        output_file=bam_hints_file,
+                        output_file=out_file,
                         library_type=args.bam_library,
-                        contig=original_contig_name,
+                        contig=orig_name,
                         contig_map=inv_contig_map,
                         min_intron_len=args.min_intron,
                         max_intron_len=args.max_intron,
                         min_mapping_quality=20,
                         filter_multimappers=True,
-                        threads=1,  # Per-contig processing
+                        threads=1,
                     )
+                    if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
+                        with open(out_file, "r") as f:
+                            count = sum(1 for line in f if not line.startswith("#"))
+                        return c_name, out_file, count
+                    return c_name, None, 0
 
-                    if (
-                        os.path.isfile(bam_hints_file)
-                        and os.path.getsize(bam_hints_file) > 0
-                    ):
-                        bam_hints_files[contig_name] = bam_hints_file
-                        # Count hints in this file
-                        with open(bam_hints_file, "r") as f:
-                            hint_count = sum(
-                                1 for line in f if not line.startswith("#")
-                            )
+                if args.cpus > 1 and len(contigs) > 1:
+                    with ThreadPoolExecutor(max_workers=max(1, args.cpus)) as ex:
+                        bam_results = list(ex.map(_run_bam_contig, contigs))
+                else:
+                    bam_results = [_run_bam_contig(c) for c in contigs]
+
+                for c_name, out_file, hint_count in bam_results:
+                    if out_file is not None:
+                        bam_hints_files[c_name] = out_file
                         bam_stats["total_hints"] += hint_count
                         bam_stats["contigs_with_hints"] += 1
                     else:
@@ -544,47 +624,20 @@ def predict(args):
 
             # Save concatenated Augustus hints to misc_dir for debugging
             augustus_hints_output = os.path.join(misc_dir, "augustus.hints.gff")
-            if not checkfile(augustus_hints_output):
-                try:
-                    # Collect all hints and sort by contig and position for readability
-                    all_hints = []
-                    for contig in contigs:
-                        contig_name = os.path.basename(contig)
-                        augustus_hints = os.path.join(
-                            tmp_dir, f"{contig_name}.hintsfile"
-                        )
-                        if os.path.isfile(augustus_hints):
-                            with open(augustus_hints, "r") as infile:
-                                for line in infile:
-                                    if not line.startswith("#"):
-                                        all_hints.append(line.rstrip())
-
-                    # Sort hints by contig name and start position
-                    def sort_gff_line(line):
-                        parts = line.split("\t")
-                        if len(parts) >= 4:
-                            contig = parts[0]
-                            try:
-                                start = int(parts[3])
-                            except:
-                                start = 0
-                            return (contig, start)
-                        return (line, 0)
-
-                    all_hints.sort(key=sort_gff_line)
-
-                    # Write sorted hints
-                    with open(augustus_hints_output, "w") as outfile:
-                        for hint in all_hints:
-                            outfile.write(hint + "\n")
-
-                    logger.info(f"Augustus hints saved to: {augustus_hints_output}")
-                except Exception as e:
-                    logger.warning(f"Failed to save Augustus hints file: {e}")
+            try:
+                _write_sorted_hints(
+                    contigs,
+                    tmp_dir,
+                    ".hintsfile",
+                    augustus_hints_output,
+                    logger,
+                    label="Augustus hints",
+                )
+            except Exception as e:
+                logger.warning(f"Failed to save Augustus hints file: {e}")
 
         if "genemark" in params["abinitio"]:  # generate GeneMark hints files
             logger.info("Parsing alignments and generating hints files for GeneMark")
-            from .abinitio import _generate_genemark_hints_from_alignments
 
             genemark_stats = {
                 "merged": 0,
@@ -593,21 +646,35 @@ def predict(args):
                 "total_intron_hints": 0,
             }
 
-            # Generate hints for each contig
+            # Parse genome-wide alignments ONCE and group intron hints by contig
+            transcript_align = TranAlign if checkfile(TranAlign) else None
+            protein_align = ProtAlign if checkfile(ProtAlign) else None
+            gm_hints_by_contig = (
+                collect_genemark_intron_hints_from_alignments(
+                    transcript_alignments=transcript_align,
+                    protein_alignments=protein_align,
+                )
+                if (transcript_align or protein_align)
+                else {}
+            )
+
+            # Write per-contig hints and join with BAM hints if available
             for contig in contigs:
                 contig_name = os.path.basename(contig)
+                contig_stem = (
+                    contig_name[:-6]
+                    if contig_name.endswith(".fasta")
+                    else os.path.splitext(contig_name)[0]
+                )
                 hints_file = os.path.join(tmp_dir, f"{contig_name}.genemark_hints.gff")
 
-                # Generate hints from alignments if available
-                transcript_align = TranAlign if checkfile(TranAlign) else None
-                protein_align = ProtAlign if checkfile(ProtAlign) else None
-
-                if transcript_align or protein_align:
-                    _generate_genemark_hints_from_alignments(
-                        transcript_alignments=transcript_align,
-                        protein_alignments=protein_align,
-                        output_hints=hints_file,
-                    )
+                contig_gm_hints = gm_hints_by_contig.get(contig_stem, [])
+                if contig_gm_hints:
+                    contig_gm_hints.sort(key=lambda r: (int(r[3]), int(r[4])))
+                    with open(hints_file, "w") as hf:
+                        hf.write("##gff-version 3\n")
+                        for row in contig_gm_hints:
+                            hf.write("\t".join(row) + "\n")
 
                 # Join with BAM hints if available
                 if contig_name in bam_hints_files:
@@ -624,18 +691,16 @@ def predict(args):
                             joined_hints = os.path.join(
                                 tmp_dir, f"{contig_name}.genemark_hints.gff.joined"
                             )
-                            result = annorefine.join_hints(
+                            annorefine.join_hints(
                                 input_files=hint_sources,
                                 output_file=joined_hints,
-                                introns_only=True,  # GeneMark typically uses intron hints
+                                introns_only=True,
                             )
                             if os.path.isfile(joined_hints):
                                 shutil.move(joined_hints, hints_file)
                                 genemark_stats["merged"] += 1
                         elif not os.path.isfile(hints_file):
-                            # Only BAM hints available
-                            # Filter for introns only for GeneMark
-                            result = annorefine.join_hints(
+                            annorefine.join_hints(
                                 input_files=[bam_hints_files[contig_name]],
                                 output_file=hints_file,
                                 introns_only=True,
@@ -664,43 +729,17 @@ def predict(args):
 
             # Save concatenated GeneMark hints to misc_dir for debugging
             genemark_hints_output = os.path.join(misc_dir, "genemark.hints.gff")
-            if not checkfile(genemark_hints_output):
-                try:
-                    # Collect all hints and sort by contig and position for readability
-                    all_hints = []
-                    for contig in contigs:
-                        contig_name = os.path.basename(contig)
-                        genemark_hints = os.path.join(
-                            tmp_dir, f"{contig_name}.genemark_hints.gff"
-                        )
-                        if os.path.isfile(genemark_hints):
-                            with open(genemark_hints, "r") as infile:
-                                for line in infile:
-                                    if not line.startswith("#"):
-                                        all_hints.append(line.rstrip())
-
-                    # Sort hints by contig name and start position
-                    def sort_gff_line(line):
-                        parts = line.split("\t")
-                        if len(parts) >= 4:
-                            contig = parts[0]
-                            try:
-                                start = int(parts[3])
-                            except:
-                                start = 0
-                            return (contig, start)
-                        return (line, 0)
-
-                    all_hints.sort(key=sort_gff_line)
-
-                    # Write sorted hints
-                    with open(genemark_hints_output, "w") as outfile:
-                        for hint in all_hints:
-                            outfile.write(hint + "\n")
-
-                    logger.info(f"GeneMark hints saved to: {genemark_hints_output}")
-                except Exception as e:
-                    logger.warning(f"Failed to save GeneMark hints file: {e}")
+            try:
+                _write_sorted_hints(
+                    contigs,
+                    tmp_dir,
+                    ".genemark_hints.gff",
+                    genemark_hints_output,
+                    logger,
+                    label="GeneMark hints",
+                )
+            except Exception as e:
+                logger.warning(f"Failed to save GeneMark hints file: {e}")
 
         # Check if memory monitoring is enabled (default: True, disabled with --disable-memory-monitoring)
         monitor_memory = not getattr(args, "disable_memory_monitoring", False)
@@ -736,20 +775,18 @@ def predict(args):
             # Set environment variable so memory monitoring knows where to write files
             os.environ["FUNANNOTATE2_OUTPUT_DIR"] = args.out
 
-            # Estimate total memory usage and suggest CPU allocation
+            # Estimate total memory usage and apply CPU constraint when needed
+            abinitio_cpus = args.cpus
             try:
                 from .memory import (
                     estimate_total_memory_usage,
-                    get_system_memory_info,
                     suggest_cpu_allocation,
                 )
 
-                # Get list of tools that will be run
                 tools = list(params["abinitio"].keys())
                 memory_estimate = estimate_total_memory_usage(contigs, tools)
 
-                # Suggest CPU allocation if memory limit is set
-                if memory_limit:
+                if memory_limit and contigs:
                     avg_memory_per_contig = memory_estimate[
                         "total_predicted_peak_mb"
                     ] / len(contigs)
@@ -758,8 +795,9 @@ def predict(args):
                     )
 
                     if suggestion["memory_limited"]:
+                        abinitio_cpus = suggestion["suggested_cpus"]
                         logger.warning(
-                            f"Memory constraint detected: reducing CPUs from {args.cpus} to {suggestion['suggested_cpus']}"
+                            f"Memory constraint detected: reducing CPUs from {args.cpus} to {abinitio_cpus}"
                         )
 
             except ImportError:
@@ -768,37 +806,30 @@ def predict(args):
                 )
                 monitor_memory = False
         else:
+            abinitio_cpus = args.cpus
             logger.info(
                 "Memory monitoring disabled by --disable-memory-monitoring flag"
             )
 
-        # now run ab intio in parallel - build commands after memory detection
-        abinit_cmds = []
+        # now run ab initio in parallel - build commands after memory detection
+        abinit_cmds = [
+            (c, params, logger, monitor_memory, memory_limit) for c in contigs
+        ]
 
-        for c in contigs:
-            abinit_cmds.append((c, params, logger, monitor_memory, memory_limit))
+        logger.info(f"Running ab initio gene predictions using {abinitio_cpus} cpus")
 
-        logger.info(f"Running ab initio gene predictions using {args.cpus} cpus")
-
-        # Enhanced memory-aware job scheduling
         if monitor_memory and memory_limit:
-            memory_aware_job_execution(abinit_cmds, args.cpus, memory_limit, logger)
-        elif monitor_memory:
-            runProcessJob(
-                abinitio_wrapper,
-                abinit_cmds,
-                cpus=args.cpus,
-            )
+            memory_aware_job_execution(abinit_cmds, abinitio_cpus, memory_limit, logger)
         else:
             runProcessJob(
                 abinitio_wrapper,
                 abinit_cmds,
-                cpus=args.cpus,
+                cpus=abinitio_cpus,
             )
 
-        # get all predictions
-        gene_counts = external_counts
-        abinitio_preds = external_abinitio
+        # get all predictions (copy so we don't mutate external_* collections)
+        gene_counts = dict(external_counts)
+        abinitio_preds = list(external_abinitio)
         if checkfile(ProtGenes):
             abinitio_preds.append(ProtGenes)
         if checkfile(TranGenes):
@@ -888,9 +919,6 @@ def predict(args):
                     f"{ab} predictions filtered: {stats['kept']} kept, {stats['filtered']} filtered (protein length {args.min_protein_length}-{args.max_protein_length} aa)"
                 )
 
-        # clean up
-        shutil.rmtree(tmp_dir)
-
         logger.info(
             f"Ab initio predictions finished:\n{json.dumps(gene_counts, indent=2)}"
         )
@@ -949,11 +977,16 @@ def predict(args):
     # Group active prediction files by tool name (augustus and augustus-hiq share the 'augustus' score)
     tool_to_files = {}
     for ap in abinitio_preds:
-        ab_initio_tool = os.path.basename(ap).split(".")[1]
+        base = os.path.basename(ap)
+        if base.startswith("predictions.") and base.endswith(".gff3"):
+            ab_initio_tool = base[len("predictions.") : -len(".gff3")]
+        else:
+            ab_initio_tool = base.split(".")[1]
         if ab_initio_tool == "augustus-hiq":
             ab_initio_tool = "augustus"
         tool_to_files.setdefault(ab_initio_tool, []).append(ap)
 
+    busco_lineage_name = os.path.basename(busco_model_path)
     abinitio_scores_file = os.path.join(misc_dir, "abinitio_algorithm_scoring.json")
     cached_scores = {}
     if checkfile(abinitio_scores_file):
@@ -971,10 +1004,11 @@ def predict(args):
         entry = cached_scores.get(tool_name)
         if not isinstance(entry, dict) or "busco" not in entry:
             tools_to_score.append(tool_name)
+        elif entry.get("busco_lineage") and entry.get("busco_lineage") != busco_lineage_name:
+            tools_to_score.append(tool_name)
         elif "files" in entry and entry["files"] != current_fp:
             tools_to_score.append(tool_name)
         elif "files" not in entry:
-            # Legacy scoring file without file fingerprints: verify .prots.fa is not older than the GFF3
             for f in tool_files:
                 prots_fa = os.path.join(misc_dir, os.path.basename(f) + ".prots.fa")
                 if not checkfile(prots_fa) or os.path.getmtime(prots_fa) < os.path.getmtime(f):
@@ -985,32 +1019,46 @@ def predict(args):
         logger.info("Existing abinitio scoring file present, will re-use and continue")
     else:
         logger.info(
-            f"Measuring assembly completeness with buscolite [lineage={os.path.basename(busco_model_path)}] for ab initio predictions"
+            f"Measuring assembly completeness with buscolite [lineage={busco_lineage_name}] for ab initio predictions"
         )
         for tool_name in tools_to_score:
-            tool_cov = 0.0
             tool_files = tool_to_files[tool_name]
+            prot_files = []
             for ap in tool_files:
                 ProtPreds = os.path.join(misc_dir, os.path.basename(ap) + ".prots.fa")
                 gene_models = gff2dict(ap, GenomeFasta)
                 _dict2proteins(gene_models, output=ProtPreds, strip_stop=True)
                 if checkfile(ProtPreds):
-                    d, m, stats, cfg = runbusco(
-                        ProtPreds,
-                        busco_model_path,
-                        mode="proteins",
-                        cpus=args.cpus,
-                        logger=logger,
-                        verbosity=0,
-                    )
-                    cov = (stats["single-copy"] + stats["duplicated"]) / float(
-                        stats["total"]
-                    )
+                    prot_files.append(ProtPreds)
+            if not prot_files:
+                tool_cov = 0.0
+            else:
+                if len(prot_files) == 1:
+                    busco_input = prot_files[0]
                 else:
-                    cov = 0.00
-                tool_cov += cov
+                    # Combine e.g. augustus + augustus-hiq so duplicated BUSCOs are NOT double-counted
+                    busco_input = os.path.join(misc_dir, f"{tool_name}.combined.prots.fa")
+                    with open(busco_input, "w") as out_fa:
+                        for pf in prot_files:
+                            with open(pf, "r") as in_fa:
+                                shutil.copyfileobj(in_fa, out_fa)
+                d, m, stats, cfg = runbusco(
+                    busco_input,
+                    busco_model_path,
+                    mode="proteins",
+                    cpus=args.cpus,
+                    logger=logger,
+                    verbosity=0,
+                )
+                total_buscos = float(stats.get("total", 0))
+                tool_cov = (
+                    (stats["single-copy"] + stats["duplicated"]) / total_buscos
+                    if total_buscos > 0
+                    else 0.0
+                )
             cached_scores[tool_name] = {
                 "busco": tool_cov,
+                "busco_lineage": busco_lineage_name,
                 "files": {os.path.basename(f): file_sha256(f) for f in tool_files},
             }
 
@@ -1039,9 +1087,6 @@ def predict(args):
     logger.info(
         f"Calculated ab initio weights from data: {sorted(weightings, key=lambda item: int(item.split(':')[1]), reverse=True)}"
     )
-    consensus_tmp = os.path.join(tmp_dir, "evm")
-    if not os.path.isdir(consensus_tmp):
-        os.makedirs(consensus_tmp)
     # now run consensus, re-using existing predictions only if built with the same inputs
     p_aligns = []
     if checkfile(ProtAlign):
@@ -1052,7 +1097,6 @@ def predict(args):
     consensus_weights = os.path.join(misc_dir, "consensus.predictions.weights.json")
     refined_consensus = os.path.join(misc_dir, "consensus.predictions.utr_refined.gff3")
     utr_record = os.path.join(misc_dir, "consensus.predictions.utr_refined.json")
-    consensus_backup = os.path.join(misc_dir, "consensus.predictions.pre_utr_refinement.gff3")
     rebuild_consensus, reason = consensus_needs_rebuild(
         Consensus,
         consensus_weights,
@@ -1066,7 +1110,7 @@ def predict(args):
         if checkfile(Consensus):
             logger.info(f"Re-generating consensus predictions: {reason}")
         # remove stale consensus and anything derived from it
-        remove_files([Consensus, refined_consensus, utr_record, consensus_backup, consensus_weights])
+        remove_files([Consensus, refined_consensus, utr_record, consensus_weights])
         # run gfftk consensus
         _ = generate_consensus(
             GenomeFasta,
@@ -1139,15 +1183,11 @@ def predict(args):
                     # Move the output to the final location
                     shutil.move(annorefine_output, refined_consensus)
 
-                    # Replace consensus with refined version
+                    # Use refined version (original Consensus remains untouched on disk)
                     logger.info("UTR refinement completed successfully")
-                    # Keep backup of original consensus
-                    if not os.path.isfile(consensus_backup):
-                        shutil.copy(Consensus, consensus_backup)
                     write_utr_refinement_record(
                         utr_record, Consensus, args.bam, args.bam_library
                     )
-                    # Use refined version
                     Consensus = refined_consensus
                 else:
                     logger.warning(
@@ -1190,12 +1230,14 @@ def predict(args):
     logger.info(
         f"Merging all gene models, sorting, and renaming using locus_tag={args.name}"
     )
+    model_files = [f for f in (Consensus, trna_predictions) if checkfile(f)]
     consensus_models = merge_rename_models(
-        [Consensus, trna_predictions],
+        model_files,
         GenomeFasta,
         finalGFF3,
         locus_tag=args.name,
         contig_map=contig_name_map,
+        numbering=getattr(args, "numbering", 1),
     )
     # generate renaming output files
     # if there are mitoContigs, add them back but annotate the contig header
@@ -1229,33 +1271,47 @@ def predict(args):
         "Annotation statistics:\n{}".format(json.dumps(consensus_stats, indent=2))
     )
     # we are finished here with coding sequences, lets check completeness
-    logger.info(
-        f"Measuring assembly completeness with buscolite [lineage={os.path.basename(busco_model_path)}]"
-    )
-    d, m, stats, cfg = runbusco(
-        finalProteins,
-        busco_model_path,
-        mode="proteins",
-        cpus=args.cpus,
-        logger=logger,
-        verbosity=0,
-    )
-    logger.info(
-        "Assembly completeness:\n complete={:} [{:.2%}]\n single-copy={:} [{:.2%}]\n fragmented={:} [{:.2%}]\n duplicated={:} [{:.2%}]\n missing={:} [{:.2%}]\n total={:} [{:.2%}]".format(
-            stats["single-copy"] + stats["duplicated"],
-            ((stats["single-copy"] + stats["duplicated"]) / float(stats["total"])),
-            stats["single-copy"],
-            (stats["single-copy"] / float(stats["total"])),
-            stats["fragmented"],
-            (stats["fragmented"] / float(stats["total"])),
-            stats["duplicated"],
-            (stats["duplicated"] / float(stats["total"])),
-            stats["missing"],
-            (stats["missing"] / float(stats["total"])),
-            stats["total"],
-            (stats["total"] / float(stats["total"])),
+    if checkfile(finalProteins):
+        logger.info(
+            f"Measuring assembly completeness with buscolite [lineage={os.path.basename(busco_model_path)}]"
         )
-    )
+        d, m, stats, cfg = runbusco(
+            finalProteins,
+            busco_model_path,
+            mode="proteins",
+            cpus=args.cpus,
+            logger=logger,
+            verbosity=0,
+        )
+    else:
+        logger.warning(
+            "No predicted protein sequences found; skipping final BUSCO completeness check"
+        )
+        stats = {
+            "single-copy": 0,
+            "fragmented": 0,
+            "duplicated": 0,
+            "missing": 0,
+            "total": 0,
+        }
+    total_busco = float(stats.get("total", 0))
+    if total_busco > 0:
+        logger.info(
+            "Assembly completeness:\n complete={:} [{:.2%}]\n single-copy={:} [{:.2%}]\n fragmented={:} [{:.2%}]\n duplicated={:} [{:.2%}]\n missing={:} [{:.2%}]\n total={:} [{:.2%}]".format(
+                stats["single-copy"] + stats["duplicated"],
+                ((stats["single-copy"] + stats["duplicated"]) / total_busco),
+                stats["single-copy"],
+                (stats["single-copy"] / total_busco),
+                stats["fragmented"],
+                (stats["fragmented"] / total_busco),
+                stats["duplicated"],
+                (stats["duplicated"] / total_busco),
+                stats["missing"],
+                (stats["missing"] / total_busco),
+                stats["total"],
+                1.0,
+            )
+        )
 
     # write a summary json file that can be used downstream
     summary = {
@@ -1263,16 +1319,13 @@ def predict(args):
         "taxonomy": taxonomy,
         "species": args.species,
         "strain": args.strain,
-        "prediction-params": args.params if args.params is not None else None,
+        "prediction-params": args.params,
         "busco-models": busco_model_path,
         "busco-completeness": stats,
         "stats": consensus_stats,
     }
     with open(finalSummary, "w") as jsonout:
         json.dump(summary, jsonout, indent=2)
-
-    # finish
-    finishLogging(log, vars(sys.modules[__name__])["__name__"])
 
 
 def sanitize_external(gff3, fasta, contig_map, debug=False):
@@ -1307,7 +1360,9 @@ def sanitize_external(gff3, fasta, contig_map, debug=False):
     return Swap, source
 
 
-def merge_rename_models(gffList, genome, output, locus_tag="FUN_", contig_map={}):
+def merge_rename_models(
+    gffList, genome, output, locus_tag="FUN_", contig_map=None, numbering=1
+):
     """
     Merge and rename gene models from multiple GFF files.
 
@@ -1321,11 +1376,13 @@ def merge_rename_models(gffList, genome, output, locus_tag="FUN_", contig_map={}
     - genome (str): Path to the genome file.
     - output (str): Path to save the merged and renamed gene models in GFF3 format.
     - locus_tag (str, optional): Prefix for the locus tag (default is "FUN_").
-    - contig_map (dict, optional): Dictionary mapping contig names (default is {}).
+    - contig_map (dict, optional): Dictionary mapping contig names (default is None).
+    - numbering (int, optional): Starting locus tag counter (default is 1).
 
     Returns:
     - dict: Dictionary containing the merged and renamed gene models.
     """
+    contig_map = contig_map or {}
 
     def _sortDict(d):
         return (d[1]["contig"], d[1]["location"][0])
@@ -1339,7 +1396,7 @@ def merge_rename_models(gffList, genome, output, locus_tag="FUN_", contig_map={}
     sGenes = natsorted(iter(Genes.items()), key=_sortDict)
     sortedGenes = OrderedDict(sGenes)
     renamedGenes = {}
-    counter = 1
+    counter = max(1, int(numbering))
     locus_tag = locus_tag.rstrip("_")
     for k, v in list(sortedGenes.items()):
         locusTag = locus_tag + "_" + str(counter).zfill(6)
@@ -1364,7 +1421,7 @@ def memory_aware_job_execution(abinit_cmds, cpus, memory_limit_gb, logger):
     2. Fall back to sequential execution for high-memory jobs
     3. Track any OOM failures for user feedback
     """
-    from .memory import get_contig_length, predict_memory_usage, get_system_memory_info
+    from .memory import get_contig_length, predict_memory_usage
     from .utilities import runProcessJob
 
     # Categorize jobs by memory requirements
@@ -1473,6 +1530,7 @@ def abinitio_wrapper(
     """
     memory_stats = {}
     contig_name = os.path.basename(contig)
+    contig_length = None
 
     # Get contig length for memory prediction if monitoring is enabled
     if monitor_memory:
@@ -1517,7 +1575,7 @@ def abinitio_wrapper(
             try:
                 run_func(*args, **kwargs)
                 return True, None
-            except Exception as e:
+            except (Exception, SystemExit) as e:
                 error_msg = f"Tool {tool_name} failed on {contig_name}: {e}"
                 logger.error(error_msg)
 
@@ -1533,6 +1591,7 @@ def abinitio_wrapper(
 
                 return False, error_msg
 
+        predicted_mb = 0.0
         try:
             # Get memory prediction
             prediction = predict_memory_usage(tool_name, contig_length)
@@ -1573,7 +1632,7 @@ def abinitio_wrapper(
             run_func(*args, **kwargs)
             return True, None
 
-        except Exception as e:
+        except (Exception, SystemExit) as e:
             error_msg = f"Tool {tool_name} failed on {contig_name}: {e}"
             logger.error(error_msg)
 
@@ -1583,7 +1642,8 @@ def abinitio_wrapper(
                 oom_indicator in error_str
                 for oom_indicator in ["memory", "oom", "killed", "signal 9"]
             ):
-                oom_msg = f"LIKELY OOM ERROR: {tool_name} on contig {contig_name} (length: {contig_length:,} bp, predicted: {predicted_mb:.1f} MB)"
+                len_str = f"{contig_length:,} bp" if contig_length is not None else "unknown"
+                oom_msg = f"LIKELY OOM ERROR: {tool_name} on contig {contig_name} (length: {len_str}, predicted: {predicted_mb:.1f} MB)"
                 logger.error(oom_msg)
                 return False, oom_msg
 
@@ -1693,9 +1753,10 @@ def abinitio_wrapper(
 
     if oom_errors:
         oom_tool_names = [tool for tool, _ in oom_errors]
+        len_str = f"{contig_length:,} bp" if contig_length is not None else "unknown"
         logger.error(
             f"LIKELY OOM ERRORS for {contig_name}: {', '.join(oom_tool_names)} "
-            f"(contig length: {contig_length:,} bp)"
+            f"(contig length: {len_str})"
         )
 
     if tools_run:
@@ -1740,9 +1801,22 @@ def calculate_weights(scores, cli_weights):
             if ":" in x:
                 tool, weight = x.split(":", 1)
                 usr_weights[tool] = int(weight)
-    aug_busco = scores.get("augustus", {}).get("busco", 0.0)
-    aug_aed = scores.get("augustus", {}).get("train", {}).get("average_aed", 0.0)
-    aug_exon = scores.get("augustus", {}).get("train", {}).get("exon_sensitivity", 0.0)
+    # Reference predictor: prefer 'augustus', otherwise pick the highest-BUSCO
+    # trained predictor (or highest-BUSCO predictor overall) so --skip-predictors augustus
+    # never compares against (0.0, 0.0, 0.0).
+    if "augustus" in scores:
+        ref_key = "augustus"
+    elif scores:
+        trained_keys = [k for k, v in scores.items() if "train" in v]
+        pool = trained_keys if trained_keys else list(scores.keys())
+        ref_key = max(pool, key=lambda k: scores[k].get("busco", 0.0))
+    else:
+        ref_key = None
+
+    ref_entry = scores.get(ref_key, {}) if ref_key else {}
+    aug_busco = ref_entry.get("busco", 0.0)
+    aug_aed = ref_entry.get("train", {}).get("average_aed", 0.0)
+    aug_exon = ref_entry.get("train", {}).get("exon_sensitivity", 0.0)
     for k, v in scores.items():
         if k in usr_weights:
             weights[k] = usr_weights.get(k)
