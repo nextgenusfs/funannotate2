@@ -99,24 +99,21 @@ class TestSearchFunctions(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["coords"], (100, 350))
 
-        # With fluff=0, they should not merge
-        # Note: The function checks if (result[-1]["coords"][1] - x["coords"][0]) < fluff
-        # So we need fluff=0 to prevent merging
+        # With fluff=0, hits separated by 50 bp should not merge
         result = merge_overlapping_hits(hits, fluff=0)
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result[0]["coords"], (100, 350))
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0]["coords"], (100, 200))
+        self.assertEqual(result[1]["coords"], (250, 350))
 
-        # Let's test with a much larger gap to ensure no merging
+        # Hits separated by 19,800 bp should not merge with fluff=1000
         hits_far_apart = [
             {"coords": (100, 200), "score": 10},
             {"coords": (20000, 30000), "score": 20},  # Very far apart
         ]
-        # The function will still merge these hits with fluff=1000
-        # because it checks if (result[-1]["coords"][1] - x["coords"][0]) < fluff
-        # which is (200 - 20000) < 1000, which is -19800 < 1000, which is true
         result = merge_overlapping_hits(hits_far_apart, fluff=1000)
-        self.assertEqual(len(result), 1)
-        self.assertEqual(result[0]["coords"], (100, 30000))
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0]["coords"], (100, 200))
+        self.assertEqual(result[1]["coords"], (20000, 30000))
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 import tempfile
@@ -66,7 +67,7 @@ def align_transcripts(
     genes,
     cpus=1,
     max_intron=3000,
-    log=sys.stderr.write,
+    log=None,
     tmpdir=None,
 ):
     """
@@ -82,9 +83,11 @@ def align_transcripts(
         genes (str): Path to store the extracted full-length gene models in GFF3 format.
         cpus (int, optional): Number of CPUs to use for alignment. Defaults to 1.
         max_intron (int, optional): Maximum intron length allowed. Defaults to 3000.
-        log (function, optional): Logging function. Defaults to sys.stderr.write.
+        log (logging.Logger, optional): Logger object. Defaults to module logger.
         tmpdir (str, optional): Accepted for API parity with ``align_proteins``; currently unused because the gapmm2 backend writes directly to ``output=evidence``. Defaults to ``None`` (resolves to ``tempfile.gettempdir()`` when relied upon).
     """
+    if log is None:
+        log = logging.getLogger(__name__)
     # function to run spliced transcript alignment using gapmm2 (mm2 + edlib refinement)
     # generate an EVM compatible GFF alignment file, parse data and pull out any full length gene models
     log.info("Aligning transcript evidence to the genome assembly with gapmm2")
@@ -114,7 +117,7 @@ def align_proteins(
     genes,
     cpus=1,
     max_intron=3000,
-    log=sys.stderr.write,
+    log=None,
     tmpdir=None,
 ):
     """
@@ -129,12 +132,14 @@ def align_proteins(
         genes (str): Output file path for the valid gene models.
         cpus (int, optional): Number of CPUs to use for alignment. Defaults to 1.
         max_intron (int, optional): Maximum intron length for alignment. Defaults to 3000.
-        log (function, optional): Logger function for info and error messages. Defaults to sys.stderr.write.
+        log (logging.Logger, optional): Logger object for info and error messages. Defaults to module logger.
         tmpdir (str, optional): Temporary directory path for storing intermediate files. Defaults to the system temporary directory (``tempfile.gettempdir()``), which honors ``$TMPDIR``.
 
     Returns:
         None
     """
+    if log is None:
+        log = logging.getLogger(__name__)
     # function to align protein evidence to genome with miniprot
     # generate evidence alignments and then parse any full length models
     if tmpdir is None:
@@ -154,17 +159,20 @@ def align_proteins(
         os.path.abspath(proteins),
     ]
     try:
-        runSubprocess(cmd, log, stdout=mini_tmp)
-    except Exception as e:
-        log.error(f"Error occurred during `runSubprocess`: {e}")
-        os.remove(mini_tmp)
-    # miniprot uses non-standard gff, so load with gfftk parse
-    # now we need to parse this evidence GFF3 file and look for full length
-    n_aligns, n_genes = split_evidence_and_genes(
-        mini_tmp, fasta, evidence, genes, gff_format="miniprot"
-    )
-    log.info(f"Generated {n_aligns} alignments: {n_genes} were valid gene models")
-    os.remove(mini_tmp)
+        try:
+            runSubprocess(cmd, log, stdout=mini_tmp)
+        except Exception as e:
+            log.error(f"Error occurred during `runSubprocess`: {e}")
+            raise
+        # miniprot uses non-standard gff, so load with gfftk parse
+        # now we need to parse this evidence GFF3 file and look for full length
+        n_aligns, n_genes = split_evidence_and_genes(
+            mini_tmp, fasta, evidence, genes, gff_format="miniprot"
+        )
+        log.info(f"Generated {n_aligns} alignments: {n_genes} were valid gene models")
+    finally:
+        if os.path.exists(mini_tmp):
+            os.remove(mini_tmp)
 
 
 def align_mito(query, cpus=1, min_cov=0.65, min_qual=50, debug=False):

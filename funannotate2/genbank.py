@@ -1,4 +1,5 @@
 import datetime
+import os
 import random
 import sys
 
@@ -74,18 +75,26 @@ def gff3_to_gbio(
                 else:
                     return coords
 
-    Seqs = fasta2dict(fasta, full_header=True)
-    if isinstance(gff3, str):
-        Genes = gff2dict(gff3, fasta, logger=log)
+    Seqs = fasta2dict(fasta, full_header=False)
+    if isinstance(gff3, (str, os.PathLike)):
+        Genes = gff2dict(os.fspath(gff3), fasta, logger=log)
     elif isinstance(gff3, dict):
         Genes = gff3
+    else:
+        raise TypeError(f"Expected GFF3 path or dict, got {type(gff3).__name__}")
     records = []
     for k, v in Genes.items():
         loff = offset
         roff = offset
         if (
-            "mRNA" in v["type"]
+            "mRNA" in v.get("type", ())
+            and v.get("contig") in Seqs
+            and v.get("CDS")
             and len(v["CDS"][0]) > 0
+            and v.get("mRNA")
+            and len(v["mRNA"][0]) > 0
+            and v.get("protein")
+            and v["protein"][0]
             and v["protein"][0].startswith("M")
             and v["protein"][0].endswith("*")
         ):
@@ -93,7 +102,6 @@ def gff3_to_gbio(
             if start_pos <= 0:
                 start_pos = 1
                 start_idx = 0
-                loff = min(v["location"])
             else:
                 start_idx = start_pos - 1
             end_pos = max(v["location"]) + roff
@@ -137,7 +145,7 @@ def gff3_to_gbio(
                     qualifiers=[
                         gb_io.Qualifier("gene", value=v["ids"][0]),
                         gb_io.Qualifier("locus_tag", value=k),
-                        gb_io.Qualifier("translation", value=v["protein"][0]),
+                        gb_io.Qualifier("translation", value=v["protein"][0].rstrip("*")),
                         gb_io.Qualifier("codon_start", value=str(v["codon_start"][0])),
                     ],
                 )

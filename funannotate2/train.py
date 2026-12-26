@@ -1,6 +1,7 @@
 import datetime
 import getpass
 import json
+import logging
 import os
 import random
 import shutil
@@ -174,7 +175,7 @@ def train(args):
                     f"Choosing best busco species based on taxonomy: {busco_species}"
                 )
                 log("Running buscolite to generate training set using filtered genome")
-                buscolite(
+                run_buscolite(
                     TrainingGenomeFasta,
                     busco_model_path,
                     args.training_set,
@@ -388,7 +389,7 @@ def train(args):
     finishLogging(log, vars(sys.modules[__name__])["__name__"])
 
 
-def buscolite(
+def run_buscolite(
     genome,
     lineage,
     output,
@@ -396,7 +397,7 @@ def buscolite(
     cpus=1,
     flanks=2000,
     mode="genome",
-    log=sys.stderr.write,
+    log=None,
     summary=False,
 ):
     """
@@ -413,12 +414,14 @@ def buscolite(
     - cpus (int, optional): Number of CPUs to use for analysis (default is 1).
     - flanks (int, optional): Offset value for flanking regions (default is 2000).
     - mode (str, optional): Analysis mode (default is "genome").
-    - log (function, optional): Logger function (default is sys.stderr.write).
-    - summary (bool, optional): Whether to generate a summary file (default is False).
+    - log (logging.Logger or callable, optional): Logger object or callable (default uses module logger).
+    - summary (bool or str, optional): Path to summary file to write (default is False).
 
     Returns:
     None
     """
+    if log is None:
+        log = logging.getLogger(__name__)
     d, m, stats, cfg = runbusco(
         genome,
         lineage,
@@ -426,22 +429,24 @@ def buscolite(
         mode=mode,
         cpus=cpus,
         offset=flanks,
-        logger=log,
+        logger=log if hasattr(log, "info") else False,
         verbosity=1,
     )
-    log.info(
-        "Analysis complete:\n single-copy={}\n fragmented={}\n duplicated={}\n total={}".format(
-            stats["single-copy"],
-            stats["fragmented"],
-            stats["duplicated"],
-            stats["total"],
-        )
+    msg = "Analysis complete:\n single-copy={}\n fragmented={}\n duplicated={}\n total={}".format(
+        stats["single-copy"],
+        stats["fragmented"],
+        stats["duplicated"],
+        stats["total"],
     )
+    if hasattr(log, "info"):
+        log.info(msg)
+    else:
+        log(msg)
     with open(output, "w") as outfile:
         gffwriter(d, outfile)
     if summary:
         with open(summary, "w") as outfile:
-            summary_writer(d, m, [], cfg, mode=mode)
+            summary_writer(d, m, [], cfg, outfile, mode=mode)
 
 
 def getTrainResults(infile):

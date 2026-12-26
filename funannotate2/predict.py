@@ -343,11 +343,16 @@ def predict(args):
         for ext in args.external:
             if checkfile(ext):
                 models, sources = sanitize_external(ext, args.fasta, contig_name_map)
-                source = list(sources)[0].lower()
+                if not models or not sources:
+                    logger.warning(
+                        f"No valid gene models mapped from external file {ext}, skipping."
+                    )
+                    continue
+                source = sorted(sources)[0].lower()
                 if source in params["abinitio"].keys():
                     source = f"{source}-ext"
                 extPred = os.path.join(misc_dir, f"predictions.{source}.gff3")
-                dict2gff3(models, output=extPred, debug=False)
+                dict2gff3(models, output=extPred, source=source, debug=False)
                 logger.info(
                     f"Parsed {len(models)} external gene models [source={source}] from {ext}"
                 )
@@ -988,7 +993,7 @@ def predict(args):
             for ap in tool_files:
                 ProtPreds = os.path.join(misc_dir, os.path.basename(ap) + ".prots.fa")
                 gene_models = gff2dict(ap, GenomeFasta)
-                _dict2proteins(gene_models, output=ProtPreds)
+                _dict2proteins(gene_models, output=ProtPreds, strip_stop=True)
                 if checkfile(ProtPreds):
                     d, m, stats, cfg = runbusco(
                         ProtPreds,
@@ -1071,9 +1076,10 @@ def predict(args):
             weightings,
             Consensus,
             repeats=maskedRegions,
-            tiebreakers="weights",
+            tiebreakers="user",
             log=logger.info,
             debug=False,
+            min_intron=getattr(args, "min_intron", 11),
             max_intron=args.max_intron,
             evidence_derived_models=["miniprot-gene", "gapmm2-gene"],
             num_processes=args.cpus,
@@ -1120,6 +1126,7 @@ def predict(args):
                     gff3_file=Consensus,
                     bam_file=args.bam,
                     output_file=annorefine_output,
+                    library_type=args.bam_library,
                     threads=args.cpus,
                     contig_map=contig_name_map,
                     enable_novel_gene_detection=False,  # Conservative: only refine existing models
@@ -1209,6 +1216,7 @@ def predict(args):
         output=finalGBK,
         organism=args.species,
         strain=args.strain,
+        tmpdir=misc_dir,
         table=1,
     )
     # write remaining output files
@@ -1289,7 +1297,10 @@ def sanitize_external(gff3, fasta, contig_map, debug=False):
     Swap = {}
     source = set()
     for k, v in Genes.items():
-        v["contig"] = inv_map.get(v["contig"])
+        mapped_contig = inv_map.get(v["contig"])
+        if mapped_contig is None:
+            continue
+        v["contig"] = mapped_contig
         v["source"] = v["source"].lower()
         Swap[k] = v
         source.add(v["source"])

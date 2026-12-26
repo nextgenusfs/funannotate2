@@ -805,7 +805,7 @@ def capfirst(x):
     return x[0].upper() + x[1:]
 
 
-def busco_search(query, buscodb, cpus=1, logger=sys.stderr):
+def busco_search(query, buscodb, cpus=1, logger=False):
     """
     Run BUSCO search on a query using a specified BUSCO database.
 
@@ -816,7 +816,7 @@ def busco_search(query, buscodb, cpus=1, logger=sys.stderr):
         query (str): Path to the query file to be analyzed.
         buscodb (str): Path to the BUSCO database to be used for the search.
         cpus (int, optional): Number of CPUs to allocate for the search process. Defaults to 1.
-        logger (file object, optional): Logger object for logging messages. Defaults to sys.stderr.
+        logger (bool or logging.Logger, optional): Logger object for logging messages. Defaults to False.
 
     Returns:
         dict: The results of the BUSCO search, containing information about the identified BUSCOs.
@@ -865,9 +865,15 @@ def busco2tsv(results, buscodb, busco_results, annots):
     if links_file:
         with open(links_file, "r") as infile:
             for line in infile:
-                line = line.strip()
-                busco_id, description, url = line.split("\t")
-                busco_data[busco_id] = {"description": description, "url": url}
+                line = line.rstrip("\r\n")
+                if not line:
+                    continue
+                parts = line.split("\t")
+                if len(parts) >= 2:
+                    busco_data[parts[0]] = {
+                        "description": parts[1],
+                        "url": parts[2] if len(parts) > 2 else "",
+                    }
     # the results object is a dictionary like this:
     # 16968at33183 {'name': '16968at33183', 'hit': 'FUN2_002340-T1', 'bitscore': 148.97767639160156, 'evalue': 1.1007091320326609e-44, 'domains': [{'hmm_from': 2, 'hmm_to': 51, 'env_from': 2, 'env_to': 60, 'score': 70.0794906616211}, {'hmm_from': 46, 'hmm_to': 97, 'env_from': 54, 'env_to': 132, 'score': 82.8307876586914}], 'length': 133, 'status': 'complete'}
     # so now we want to construct the 3 column
@@ -876,10 +882,12 @@ def busco2tsv(results, buscodb, busco_results, annots):
         for k, v in natsorted(
             results.items(), key=lambda x: (x[1]["hit"], -x[1]["bitscore"])
         ):
-            if v["name"] in busco_data:
-                defline = f"BUSCO:{k} [{odb_version}] {busco_data.get(v['name'])['description']}"
+            base_id = re.sub(r"_\d+$", "", k)
+            info = busco_data.get(base_id) or busco_data.get(v.get("name"))
+            if info:
+                defline = f"BUSCO:{base_id} [{odb_version}] {info['description']}"
             else:
-                defline = f"BUSCO:{k} [{odb_version}]"
+                defline = f"BUSCO:{base_id} [{odb_version}]"
             if v["hit"] not in a:
                 a = add2dict(a, v["hit"], "note", defline)
                 annot.write(f"{v['hit']}\tnote\t{defline}\n")

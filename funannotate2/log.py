@@ -3,11 +3,12 @@ import os
 import platform
 import tracemalloc
 
-import buscolite
-import gfftk
 import annorefine
+import buscolite
+import gapmm2
+import gfftk
 
-from .__init__ import __version__
+from . import __version__
 from .utilities import human_readable_size
 
 green = "\033[92m"
@@ -99,10 +100,11 @@ def startLogging(logfile=False):
 
 def system_info(log):
     """
-    Log system information including Python version and versions of funannotate2, gfftk, and buscolite.
+    Log system information including Python version and versions of funannotate2 and core dependencies.
 
-    This function logs the current Python version along with the versions of the funannotate2,
-    gfftk, and buscolite packages. It uses the provided logging function to output the information.
+    This function logs the current Python version along with the versions of funannotate2,
+    gfftk, buscolite, gapmm2, and annorefine packages. It uses the provided logging function
+    to output the information.
 
     Parameters:
     - log (function): A logging function to output the system information.
@@ -111,11 +113,12 @@ def system_info(log):
     - None
     """
     log(
-        "Python v{}; funannotate2 v{}; gfftk v{}; buscolite v{}; annorefine v{}".format(
+        "Python v{}; funannotate2 v{}; gfftk v{}; buscolite v{}; gapmm2 v{}; annorefine v{}".format(
             platform.python_version(),
             __version__,
             gfftk.__version__,
             buscolite.__version__,
+            gapmm2.__version__,
             annorefine.__version__,
         )
     )

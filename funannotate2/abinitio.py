@@ -1909,10 +1909,12 @@ def run_snap(genome, train_data, predictions, folder="/tmp", log=sys.stderr.writ
         with open(input, "r") as infile:
             for line in infile:
                 line = line.strip()
-                if line.startswith("#") or line.startswith("\n"):
+                if not line or line.startswith("#"):
                     continue
                 # basic gff easily parsable format here
                 cols = line.split("\t")
+                if len(cols) < 9:
+                    continue
                 contig = cols[0]
                 ID = cols[8]
                 start = int(cols[3])
@@ -1929,14 +1931,14 @@ def run_snap(genome, train_data, predictions, folder="/tmp", log=sys.stderr.writ
                         "protein": [],
                         "5UTR": [[]],
                         "3UTR": [[]],
-                        "codon_start": [[]],
+                        "codon_start": [],
                         "ids": [ID + "-T1"],
                         "CDS": [[(start, end)]],
                         "mRNA": [[(start, end)]],
                         "strand": strand,
                         "location": (start, end),
                         "contig": contig,
-                        "product": [[]],
+                        "product": ["hypothetical protein"],
                         "source": "snap",
                         "phase": [[phase]],
                         "db_xref": [[]],
@@ -1944,8 +1946,8 @@ def run_snap(genome, train_data, predictions, folder="/tmp", log=sys.stderr.writ
                         "gene_synonym": [],
                         "go_terms": [[]],
                         "note": [[]],
-                        "partialStart": [[]],
-                        "partialStop": [[]],
+                        "partialStart": [],
+                        "partialStop": [],
                         "pseudo": False,
                     }
                 else:
@@ -1959,31 +1961,8 @@ def run_snap(genome, train_data, predictions, folder="/tmp", log=sys.stderr.writ
         # translate, check partial, etc
         SeqRecords = fasta2dict(fasta)
         # loop through and make sure CDS and exons are properly sorted and codon_start is correct, translate to protein space
-
-        # Create a logger object for validate_models since it expects a logger object, not a function
-        import logging
-
-        temp_logger = logging.getLogger("temp_validate")
-        temp_logger.setLevel(logging.INFO)
-        if not temp_logger.handlers:
-            # Create a handler that uses our log function
-            class FunctionHandler(logging.Handler):
-                def __init__(self, log_func):
-                    super().__init__()
-                    self.log_func = log_func
-
-                def emit(self, record):
-                    try:
-                        msg = self.format(record)
-                        self.log_func(msg)
-                    except Exception:
-                        pass
-
-            handler = FunctionHandler(log)
-            temp_logger.addHandler(handler)
-
         Genes = validate_models(
-            Genes, SeqRecords, logger=temp_logger, table=1, gap_filter=False
+            Genes, SeqRecords, logger=log, table=1, gap_filter=False
         )
         # now write to GFF3
         dict2gff3(Genes, output)

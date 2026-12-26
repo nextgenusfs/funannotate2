@@ -74,10 +74,12 @@ class TestSanitizeExternal:
         # Call the function
         result, sources = funannotate2.predict.sanitize_external(gff3_file, fasta_file, contig_map)
 
-        # Check the result
-        assert len(result) == 2
+        # Check the result - unmapped contig2 gene should be skipped
+        assert len(result) == 1
+        assert "gene1" in result
         assert result["gene1"]["contig"] == "new_contig1"
-        assert result["gene2"]["contig"] is None  # No mapping for original_contig2
+        assert "gene2" not in result
+        assert sources == {"augustus"}
 
 
 class TestMergeRenameModels:

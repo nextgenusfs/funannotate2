@@ -378,7 +378,7 @@ class TestSearchComprehensive:
             "fungi",
             mode="proteins",
             cpus=1,
-            logger=sys.stderr,
+            logger=False,
             verbosity=0,
         )
 
