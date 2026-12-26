@@ -42,9 +42,13 @@ class CustomFormatter(logging.Formatter):
         logging.CRITICAL: file_format,
     }
 
+    FORMATTERS = {
+        level: logging.Formatter(fmt, datefmt="[%b %d %I:%M %p]")
+        for level, fmt in FORMATS.items()
+    }
+
     def format(self, record):
-        log_fmt = self.FORMATS.get(record.levelno)
-        formatter = logging.Formatter(log_fmt, datefmt="[%b %d %I:%M %p]")
+        formatter = self.FORMATTERS.get(record.levelno, self.FORMATTERS[logging.INFO])
         return formatter.format(record)
 
 
@@ -58,11 +62,23 @@ class FileFormatter(logging.Formatter):
         logging.ERROR: file_format,
         logging.CRITICAL: file_format,
     }
+    FORMATTERS = {
+        level: logging.Formatter(fmt, datefmt="[%b %d %I:%M %p]")
+        for level, fmt in FILE_FORMATS.items()
+    }
 
     def format(self, record):
-        log_fmt = self.FILE_FORMATS.get(record.levelno)
-        formatter = logging.Formatter(log_fmt, datefmt="[%b %d %I:%M %p]")
+        formatter = self.FORMATTERS.get(record.levelno, self.FORMATTERS[logging.INFO])
         return formatter.format(record)
+
+
+def _clear_handlers(logger):
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            pass
 
 
 def startLogging(logfile=False):
@@ -71,8 +87,8 @@ def startLogging(logfile=False):
 
     This function initializes logging with a custom formatter for console output.
     If a logfile path is provided, it also sets up a file handler to log messages
-    to the specified file. The logger captures memory allocation snapshots using
-    `tracemalloc` for debugging purposes.
+    to the specified file. Existing handlers on the module logger are cleared and
+    closed to avoid duplicate log lines and leaked file descriptors.
 
     Parameters:
     - logfile (str, optional): Path to a log file. If provided, logs will be written to this file.
@@ -80,9 +96,12 @@ def startLogging(logfile=False):
     Returns:
     - logging.Logger: Configured logger object for logging.
     """
-    tracemalloc.start()
+    if not tracemalloc.is_tracing():
+        tracemalloc.start()
     logger = logging.getLogger(__name__)
     logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    _clear_handlers(logger)
     sth = logging.StreamHandler()
     sth.setLevel(logging.INFO)
     sth.setFormatter(CustomFormatter())
@@ -139,13 +158,17 @@ def finishLogging(log, module):
     Returns:
     - None
     """
-    current, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
+    if tracemalloc.is_tracing():
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+    else:
+        peak = 0
     log(
         "{} module finished: peak memory usage={}".format(
             module, human_readable_size(peak)
         )
     )
+    _clear_handlers(logging.getLogger(__name__))
 
 
 def log_dependencies(script=False):

@@ -1,9 +1,35 @@
+import hashlib
 import math
-import multiprocessing
 import os
+import re
+import tempfile
+from collections import Counter
 
 import pyfastx
 from natsort import natsorted
+
+_MASKED_RE = re.compile(r"[a-z]+")
+_GAP_RE = re.compile(r"[Nn]+")
+_IUPAC = {"A", "C", "G", "T", "R", "Y", "S", "W", "K", "M", "B", "D", "H", "V", "N"}
+
+
+def _write_wrapped(outfile, seq, every=80):
+    """Stream a sequence to outfile wrapped at `every` characters per line."""
+    for i in range(0, len(seq), every):
+        outfile.write(seq[i : i + every] + "\n")
+
+
+def _calc_nl(sorted_lengths_desc, total_size, pct):
+    """Compute (N<pct>, L<pct>) from lengths sorted in descending order."""
+    if not sorted_lengths_desc or total_size <= 0:
+        return 0, 0
+    threshold = total_size * (pct / 100.0)
+    cumsum = 0
+    for idx, length in enumerate(sorted_lengths_desc, start=1):
+        cumsum += length
+        if cumsum >= threshold:
+            return length, idx
+    return sorted_lengths_desc[-1], len(sorted_lengths_desc)
 
 
 def softmask_fasta(
@@ -61,10 +87,26 @@ def softmask_fasta(
         decay=decay,
         protein=protein,
     )
-    with open(softmasked, "w") as outfile:
-        for title, seq in pyfastx.Fasta(fasta_file, build_index=False, full_name=True):
-            masked = repeat_finder.mask_repeats(seq, threshold=threshold, mask=mask)
-            outfile.write(f">{title}\n{softwrap(masked)}\n")
+    out_dir = os.path.dirname(os.path.abspath(softmasked)) or "."
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=out_dir, prefix=".softmask_", delete=False
+        ) as outfile:
+            tmp_path = outfile.name
+            for title, seq in pyfastx.Fasta(
+                fasta_file, build_index=False, full_name=True
+            ):
+                masked = repeat_finder.mask_repeats(
+                    seq, threshold=threshold, mask=mask
+                )
+                outfile.write(f">{title}\n")
+                _write_wrapped(outfile, masked)
+        os.replace(tmp_path, softmasked)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
 
 
 def countfasta(fasta_file):
@@ -79,6 +121,8 @@ def countfasta(fasta_file):
     Returns:
         int: Total number of sequences in the FASTA file.
     """
+    if not os.path.isfile(fasta_file) or os.path.getsize(fasta_file) == 0:
+        return 0
     count = 0
     for seq in pyfastx.Fasta(fasta_file, build_index=False):
         count += 1
@@ -135,7 +179,7 @@ def mergefasta(fasta_files, outfile):
     Returns:
         tuple: A tuple containing the count of unique sequences and total sequences in the merged output.
     """
-    # take a list of fasta files, dereplicate, merge
+    # take a list of fasta files, dereplicate (case-insensitive by hash), merge
     seen = set()
     n = 0
     o = 0
@@ -143,15 +187,19 @@ def mergefasta(fasta_files, outfile):
         for fa in fasta_files:
             for title, seq in pyfastx.Fasta(fa, build_index=False):
                 n += 1
-                if seq not in seen:
-                    output.write(f">{title}\n{seq}\n")
-                    seen.add(seq)
+                digest = hashlib.blake2b(
+                    seq.upper().encode("ascii", errors="ignore"), digest_size=16
+                ).digest()
+                if digest not in seen:
+                    output.write(f">{title}\n")
+                    _write_wrapped(output, seq)
+                    seen.add(digest)
                     o += 1
     return o, n
 
 
 def annotate_fasta(
-    fasta_file, outfile, ids=[], annotation="[mcode=4] [location=mitochondrion]"
+    fasta_file, outfile, ids=None, annotation="[mcode=4] [location=mitochondrion]"
 ):
     """
     Annotate specific sequences in a FASTA file with custom information.
@@ -163,17 +211,19 @@ def annotate_fasta(
     Args:
         fasta_file (str): Path to the input FASTA file.
         outfile (str): Path to the output file where annotated sequences will be written.
-        ids (list, optional): List of sequence IDs to be annotated. Defaults to an empty list.
+        ids (list or set, optional): Sequence IDs to be annotated. Defaults to None.
         annotation (str, optional): Custom annotation to be added to the specified sequences. Defaults to "[mcode=4] [location=mitochondrion]".
 
     Returns:
         None
     """
+    id_set = set(ids or ())
     with open(outfile, "w") as output:
         for title, seq in pyfastx.Fasta(fasta_file, build_index=False):
-            if title in ids:
+            if title in id_set:
                 title = f"{title} {annotation}"
-            output.write(f">{title}\n{softwrap(seq)}\n")
+            output.write(f">{title}\n")
+            _write_wrapped(output, seq)
 
 
 def fasta2chunks(fasta_file, chunks, outputdir, prefix="prots_", suffix=".fa"):
@@ -181,12 +231,12 @@ def fasta2chunks(fasta_file, chunks, outputdir, prefix="prots_", suffix=".fa"):
     Split a FASTA file into chunks and save each chunk as a separate file in the specified output directory.
 
     This function divides the input FASTA file into a specified number of chunks, writes each chunk to a separate file,
-    and saves these files in the given output directory. It ensures that the output directory exists and uses the
-    `pyfastx` library for efficient FASTA file handling.
+    and saves these files in the given output directory. It ensures that the output directory exists and streams
+    with `pyfastx` without creating sidecar index files.
 
     Args:
         fasta_file (str): Path to the input FASTA file.
-        chunks (int): Number of chunks to split the FASTA file into.
+        chunks (int): Number of chunks to split the FASTA file into (must be >= 1).
         outputdir (str): Path to the output directory where the chunked files will be saved.
         prefix (str, optional): Prefix to be added to the names of the output files. Defaults to "prots_".
         suffix (str, optional): Suffix to be added to the names of the output files. Defaults to ".fa".
@@ -194,26 +244,32 @@ def fasta2chunks(fasta_file, chunks, outputdir, prefix="prots_", suffix=".fa"):
     Returns:
         list: A list of strings, each representing the path to a saved chunked file.
     """
-    # list to store the output files
+    if chunks < 1:
+        raise ValueError("chunks must be >= 1")
+    os.makedirs(outputdir, exist_ok=True)
+    total = countfasta(fasta_file)
+    if total == 0:
+        return []
+    n_per_chunk = math.ceil(total / chunks)
     files = []
-    # check if output exists
-    if not os.path.isdir(outputdir):
-        os.makedirs(outputdir)
-    fa = pyfastx.Fasta(fasta_file)
-    n_per_chunk = math.ceil(len(fa) / chunks)
-    # built the idx ranges to split
-    steps = []
-    for i, x in enumerate(range(0, len(fa), n_per_chunk)):
-        steps.append((i, x, x + n_per_chunk))
-    for step in steps:
-        outname = os.path.join(outputdir, f"{prefix}{step[0] + 1}{suffix}")
-        files.append(outname)
-        with open(outname, "w") as outfile:
-            for idx in range(step[1], step[2]):
-                try:
-                    outfile.write(fa[idx].raw)
-                except IndexError:
-                    continue
+    current_chunk = 0
+    current_fh = None
+    try:
+        for idx, (title, seq) in enumerate(
+            pyfastx.Fasta(fasta_file, build_index=False, full_name=True)
+        ):
+            if idx % n_per_chunk == 0:
+                if current_fh is not None:
+                    current_fh.close()
+                current_chunk += 1
+                outname = os.path.join(outputdir, f"{prefix}{current_chunk}{suffix}")
+                files.append(outname)
+                current_fh = open(outname, "w")
+            current_fh.write(f">{title}\n")
+            _write_wrapped(current_fh, seq)
+    finally:
+        if current_fh is not None:
+            current_fh.close()
     return files
 
 
@@ -240,7 +296,7 @@ def simplify_headers(inputfile, outputfile, base="contig_"):
     return names
 
 
-def simplify_headers_drop(inputfile, keepfile, dropfile, base="contig_", drop=[]):
+def simplify_headers_drop(inputfile, keepfile, dropfile, base="contig_", drop=None):
     """
     Simplify headers of contigs in the input FASTA file while maintaining order.
 
@@ -252,23 +308,24 @@ def simplify_headers_drop(inputfile, keepfile, dropfile, base="contig_", drop=[]
         keepfile (str): Path to the output file to store simplified headers and sequences of contigs to be kept.
         dropfile (str): Path to the output file to store headers and sequences of contigs to be dropped.
         base (str, optional): Base string to be used for simplifying headers. Defaults to "contig_".
-        drop (list, optional): List of headers to be dropped. Defaults to an empty list.
+        drop (list or set, optional): Headers to be dropped. Defaults to None.
 
     Returns:
         dict: A dictionary mapping simplified headers to original headers.
     """
-    # will keep the same order of contigs, just simplify the headers
+    drop_set = set(drop or ())
     names = {}
-    with open(keepfile, "w") as outfile:
-        with open(dropfile, "w") as dropout:
-            for i, (title, seq) in enumerate(
-                pyfastx.Fasta(inputfile, build_index=False)
-            ):
-                if title in drop:
-                    dropout.write(f">{title}\n{softwrap(seq)}\n")
-                else:
-                    names[f"{base}{i + 1}"] = title
-                    outfile.write(f">{base}{i + 1}\n{softwrap(seq)}\n")
+    with open(keepfile, "w") as outfile, open(dropfile, "w") as dropout:
+        for i, (title, seq) in enumerate(
+            pyfastx.Fasta(inputfile, build_index=False)
+        ):
+            if title in drop_set:
+                dropout.write(f">{title}\n")
+                _write_wrapped(dropout, seq)
+            else:
+                names[f"{base}{i + 1}"] = title
+                outfile.write(f">{base}{i + 1}\n")
+                _write_wrapped(outfile, seq)
     return names
 
 
@@ -349,7 +406,8 @@ def contig_analysis(title, seq):
     """
     Perform analysis on a DNA sequence to identify masked regions and gaps.
 
-    This function examines a DNA sequence to find regions where nucleotides are masked (lowercase) and where gaps (N/n) occur. It uses the `list2groups` function to group consecutive indices of masked regions and gaps.
+    Returns 0-based inclusive (start, end) intervals for softmasked (lowercase)
+    regions and gaps (N/n) using compiled C-backed regex scanning.
 
     Args:
         title (str): The title of the DNA sequence.
@@ -358,18 +416,11 @@ def contig_analysis(title, seq):
     Returns:
         tuple: A tuple containing:
             - str: The title of the sequence.
-            - list: Grouped indices of masked regions.
-            - list: Grouped indices of gaps.
+            - list: Grouped inclusive indices of masked regions.
+            - list: Grouped inclusive indices of gaps.
     """
-    masked = []
-    gaps = []
-    for i, nuc in enumerate(seq):
-        if nuc.islower():
-            masked.append(i)
-        if nuc in ["N", "n"]:
-            gaps.append(i)
-    mask_grouped = list(list2groups(masked))
-    gaps_grouped = list(list2groups(gaps))
+    mask_grouped = [(m.start(), m.end() - 1) for m in _MASKED_RE.finditer(seq)]
+    gaps_grouped = [(m.start(), m.end() - 1) for m in _GAP_RE.finditer(seq)]
     return (title, mask_grouped, gaps_grouped)
 
 
@@ -384,15 +435,16 @@ def analyzeAssembly(
     """
     Analyze the assembly of a genome to identify masked regions and gaps.
 
-    This function processes the genome assembly to detect masked regions and gaps. It utilizes multiprocessing to analyze each contig efficiently and provides statistics on the assembly quality.
+    Streams the FASTA without creating `.fxi` sidecar index files, so it is safe
+    on read-only input directories and concurrent runs.
 
     Args:
         input (str): Path to the input genome assembly file.
-        masked_output (str): Path to save the softmasked regions output file.
-        gaps_output (str): Path to save the assembly gaps output file.
+        masked_output (str): Path to save the softmasked regions BED file.
+        gaps_output (str): Path to save the assembly gaps BED file.
         header_max (int, optional): Maximum length of contig headers. Defaults to 16.
-        split (bool, optional): Whether to split contigs into separate files. Defaults to False.
-        cpus (int, optional): Number of CPUs to use for multiprocessing. Defaults to 1.
+        split (bool or str, optional): Directory to split contigs into separate files. Defaults to False.
+        cpus (int, optional): Retained for API compatibility. Defaults to 1.
 
     Returns:
         tuple: A tuple containing:
@@ -401,101 +453,78 @@ def analyzeAssembly(
             - list: Errors encountered during analysis.
             - list: Paths to split contig files if split is enabled.
     """
-    # local mp functions
-    results = []
-
-    def _update(res):
-        results.append(res)
-
-    def _handle_error(error):
-        print(f"Error: {error}", flush=True)
-
-    # acceptable characters
-    IUPAC = {"A", "C", "G", "T", "R", "Y", "S", "W", "K", "M", "B", "D", "H", "V", "N"}
-
-    # load genome into dictionary, build index new just in case
-    if os.path.isfile(input + ".fxi"):
-        os.remove(input + ".fxi")
-    fa = pyfastx.Fasta(input, uppercase=False)
-
-    # get number of each contig and other stats
     bad_names = []
-    errors = []
     split_contigs = []
-    for base, num in fa.composition.items():
-        if base.upper() not in IUPAC:
-            errors.append((base, num))
-
-    # now loop through each contig (slow)
-    # setup pool
-    p = multiprocessing.Pool(cpus)
-    for f in fa.keys():
-        seq = fa[f]
-        if len(seq.name) > header_max:
-            bad_names.append(seq.name)
-        p.apply_async(
-            contig_analysis,
-            args=(seq.name, seq.seq),
-            callback=_update,
-            error_callback=_handle_error,
-        )
-        if split:
-            outname = os.path.join(split, f"{seq.name}.fasta")
-            split_contigs.append(outname)
-            with open(outname, "w") as outfile:
-                outfile.write(f">{seq.name}\n{softwrap(seq.seq)}\n")
-    p.close()
-    p.join()
-
-    # combine results when finished
+    counts = Counter()
+    lengths = []
     maskLen = 0
     gapLen = 0
     softmasked = {}
     asmgaps = {}
-    for r in results:
-        title, masked, gaps = r
-        maskLen += sum([x[1] - x[0] for x in masked])
-        softmasked[title] = masked
-        gapLen += sum([y[1] - y[0] for y in gaps])
-        asmgaps[title] = gaps
 
-    # calc combined
-    percentMask = maskLen / float(fa.size)
-    percentGaps = gapLen / float(fa.size)
+    if split:
+        os.makedirs(split, exist_ok=True)
+
+    if os.path.isfile(input) and os.path.getsize(input) > 0:
+        for title, seq in pyfastx.Fasta(input, build_index=False):
+            if len(title) > header_max:
+                bad_names.append(title)
+            seq_len = len(seq)
+            lengths.append(seq_len)
+            counts.update(seq.upper())
+            _, masked, gaps = contig_analysis(title, seq)
+            maskLen += sum(x[1] - x[0] + 1 for x in masked)
+            gapLen += sum(y[1] - y[0] + 1 for y in gaps)
+            softmasked[title] = masked
+            asmgaps[title] = gaps
+            if split:
+                safe_name = os.path.basename(title).replace("/", "_")
+                outname = os.path.join(split, f"{safe_name}.fasta")
+                split_contigs.append(outname)
+                with open(outname, "w") as outfile:
+                    outfile.write(f">{title}\n")
+                    _write_wrapped(outfile, seq)
+
+    errors = [(base, num) for base, num in counts.items() if base not in _IUPAC]
+    total_size = sum(lengths)
+    n_contigs = len(lengths)
+    percentMask = maskLen / float(total_size) if total_size else 0.0
+    percentGaps = gapLen / float(total_size) if total_size else 0.0
+
     if masked_output:
-        # write softmasked bed file
         counter = 1
         with open(masked_output, "w") as outfile:
             for k, v in natsorted(list(softmasked.items())):
                 for item in v:
                     if len(item) == 2:
-                        outfile.write(f"{k}\t{item[0]}\t{item[1]}\tRepeat_{counter}\n")
+                        # BED is 0-based half-open [start, end)
+                        outfile.write(f"{k}\t{item[0]}\t{item[1] + 1}\tRepeat_{counter}\n")
                         counter += 1
     if gaps_output:
-        # write assembly gaps file
         counter2 = 1
         with open(gaps_output, "w") as gapout:
             for k, v in natsorted(list(asmgaps.items())):
                 for item in v:
                     if len(item) == 2:
+                        # BED is 0-based half-open [start, end)
                         gapout.write(
-                            f"{k}\t{item[0]}\t{item[1]}\tassembly-gap_{counter2}\n"
+                            f"{k}\t{item[0]}\t{item[1] + 1}\tassembly-gap_{counter2}\n"
                         )
                         counter2 += 1
 
-    # build stats
-    n50, l50 = fa.nl(50)
-    n90, l90 = fa.nl(90)
+    sorted_desc = sorted(lengths, reverse=True)
+    n50, l50 = _calc_nl(sorted_desc, total_size, 50)
+    n90, l90 = _calc_nl(sorted_desc, total_size, 90)
     stats = {
-        "n_contigs": len(fa),
-        "size": fa.size,
+        "n_contigs": n_contigs,
+        "size": total_size,
         "softmasked": "{:.2%}".format(percentMask),
         "gaps": "{:.2%}".format(percentGaps),
         "n50": n50,
         "n90": n90,
         "l50": l50,
         "l90": l90,
-        "avg_length": int(round(fa.mean)),
+        "avg_length": int(round(total_size / n_contigs)) if n_contigs else 0,
     }
 
     return stats, bad_names, errors, split_contigs
@@ -505,7 +534,8 @@ def analyzeAssemblySimple(input, header_max=16):
     """
     Analyze the assembly for basic statistics and quality control.
 
-    This function evaluates a genome assembly file to gather basic statistics and identify potential issues. It checks for contig headers exceeding a specified length and identifies any non-standard nucleotide bases.
+    Streams the FASTA without creating `.fxi` sidecar index files, so it is safe
+    on read-only input directories and concurrent runs.
 
     Args:
         input (str): Path to the input assembly file.
@@ -517,36 +547,31 @@ def analyzeAssemblySimple(input, header_max=16):
             - list: Contig names exceeding the header length limit.
             - list: Base errors with counts.
     """
-    # set character string
-    IUPAC = {"A", "C", "G", "T", "R", "Y", "S", "W", "K", "M", "B", "D", "H", "V", "N"}
-
-    # load genome into dictionary, build index new just in case
-    if os.path.isfile(input + ".fxi"):
-        os.remove(input + ".fxi")
-    fa = pyfastx.Fasta(input, uppercase=False)
-
-    # get number of each contig and other stats
     bad_names = []
-    errors = []
-    for f in fa.keys():
-        seq = fa[f]
-        if len(seq.name) > header_max:
-            bad_names.append(seq.name)
-    for base, num in fa.composition.items():
-        if base.upper() not in IUPAC:
-            errors.append((base, num))
+    counts = Counter()
+    lengths = []
 
-    # build stats
-    n50, l50 = fa.nl(50)
-    n90, l90 = fa.nl(90)
+    if os.path.isfile(input) and os.path.getsize(input) > 0:
+        for title, seq in pyfastx.Fasta(input, build_index=False):
+            if len(title) > header_max:
+                bad_names.append(title)
+            lengths.append(len(seq))
+            counts.update(seq.upper())
+
+    errors = [(base, num) for base, num in counts.items() if base not in _IUPAC]
+    total_size = sum(lengths)
+    n_contigs = len(lengths)
+    sorted_desc = sorted(lengths, reverse=True)
+    n50, l50 = _calc_nl(sorted_desc, total_size, 50)
+    n90, l90 = _calc_nl(sorted_desc, total_size, 90)
     stats = {
-        "n_contigs": len(fa),
-        "size": fa.size,
+        "n_contigs": n_contigs,
+        "size": total_size,
         "n50": n50,
         "n90": n90,
         "l50": l50,
         "l90": l90,
-        "avg_length": int(round(fa.mean)),
+        "avg_length": int(round(total_size / n_contigs)) if n_contigs else 0,
     }
 
     return stats, bad_names, errors

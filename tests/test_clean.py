@@ -45,11 +45,13 @@ def test_is_duplicated(mock_ntf, mock_aligner, fasta_file):
     # Mock the Aligner
     mock_aligner_instance = MagicMock()
 
-    # Create a mock hit with the properties we need
+    # Create a mock hit with query span matching the query contig inside a much larger target
     mock_hit = MagicMock()
     mock_hit.mlen = 95  # Match length
     mock_hit.blen = 100  # Block length
-    mock_hit.ctg_len = 100  # Contig length
+    mock_hit.q_st = 0
+    mock_hit.q_en = 61  # Query length of FASTA_CONTENT contigs
+    mock_hit.ctg_len = 10000  # Much larger reference contig length
 
     # Set up the map method to return our mock hit
     mock_aligner_instance.map.return_value = [mock_hit]
@@ -65,7 +67,7 @@ def test_is_duplicated(mock_ntf, mock_aligner, fasta_file):
             assert header == data[0]["header"]
             assert result is True  # Should be True because pident and coverage exceed thresholds
             assert pident == 95.0  # mlen/blen * 100 = 95/100 * 100 = 95.0
-            assert coverage == 100.0  # blen/ctg_len * 100 = 100/100 * 100 = 100.0
+            assert coverage == 100.0  # (q_en - q_st)/qlen * 100 = 61/61 * 100 = 100.0
 
 
 @patch("funannotate2.clean.startLogging")
@@ -100,6 +102,7 @@ def test_clean(mock_load_genome, mock_run_thread_job, mock_start_logging, fasta_
         tmpdir = None
         logfile = "logfile.log"
         exhaustive = False
+        debug = False
 
     args = Args()
     clean(args)

@@ -1,24 +1,28 @@
+import fcntl
 import hashlib
 import json
 import multiprocessing
 import os
-import queue
 import re
+import shlex
 import shutil
-import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
+import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime
 from threading import Lock
 from urllib.request import urlopen
 
 import requests
+from natsort import natsorted
 
 from .config import augustus_species, busco_taxonomy, env
 
@@ -79,15 +83,25 @@ def execute(cmd, cwd="."):
     Raises:
     - subprocess.CalledProcessError: If the command exits with a non-zero status.
     """
-    DEVNULL = open(os.devnull, "w")
     popen = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, universal_newlines=True, stderr=DEVNULL, cwd=cwd
+        cmd,
+        stdout=subprocess.PIPE,
+        universal_newlines=True,
+        stderr=subprocess.DEVNULL,
+        cwd=cwd,
     )
-    for stdout_line in iter(popen.stdout.readline, ""):
-        yield stdout_line
-    popen.stdout.close()
-    return_code = popen.wait()
-    if return_code:
+    completed = False
+    try:
+        for stdout_line in iter(popen.stdout.readline, ""):
+            yield stdout_line
+        completed = True
+    finally:
+        if popen.stdout:
+            popen.stdout.close()
+        if not completed and popen.poll() is None:
+            popen.terminate()
+        return_code = popen.wait()
+    if completed and return_code:
         raise subprocess.CalledProcessError(return_code, cmd)
 
 
@@ -156,7 +170,9 @@ def get_odb_version(downloads_json_file):
     for taxon, info in du["busco"].items():
         if "_" in info[1]:
             odb_versions.add(info[1].rsplit("_", 1)[1])
-    return sorted(odb_versions, reverse=True)[0]
+    if not odb_versions:
+        return ""
+    return natsorted(odb_versions, reverse=True)[0]
 
 
 def ensure_busco_lineage(species, logger):
@@ -455,36 +471,39 @@ def lookup_taxonomy(name):
     Returns:
     - dict: A dictionary of taxonomic levels and names, or False if the name is invalid.
     """
+    if not name or not isinstance(name, str):
+        return False
     if " " in name:
         name = name.replace(" ", "_")
+    encoded_name = urllib.parse.quote(name, safe="")
     url = "https://taxonomy.jgi.doe.gov/stax/name/"
     try:
-        resp = requests.get(url + name, verify=False)
-        if 500 <= resp.status_code <= 599:
+        resp = requests.get(url + encoded_name, timeout=30, verify=False)
+        if resp.status_code != 200:
             return False
-        result = resp.json()[name]
-        if "error" in result:
+        payload = resp.json()
+        result = payload.get(name) if isinstance(payload, dict) else None
+        if not isinstance(result, dict) or "error" in result:
             return False
-        else:
-            # reformat result to simpler version
-            data = {}
-            for i in [
-                "domain",
-                "kingdom",
-                "phylum",
-                "class",
-                "order",
-                "family",
-                "genus",
-                "species",
-            ]:
-                if i in result:
-                    if i == "domain":
-                        data["superkingdom"] = result[i]["name"]
-                    else:
-                        data[i] = result[i]["name"]
-            return data
-    except requests.exceptions.RequestException as e:
+        # reformat result to simpler version
+        data = {}
+        for i in [
+            "domain",
+            "kingdom",
+            "phylum",
+            "class",
+            "order",
+            "family",
+            "genus",
+            "species",
+        ]:
+            if i in result:
+                if i == "domain":
+                    data["superkingdom"] = result[i]["name"]
+                else:
+                    data[i] = result[i]["name"]
+        return data
+    except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as e:
         print("ERROR in taxonomy lookup: {}".format(e))
         return False
 
@@ -776,11 +795,7 @@ def which_path(file_name):
     Returns:
     - str or None: The full path of the file if found and executable, otherwise None.
     """
-    for path in os.environ["PATH"].split(os.pathsep):
-        full_path = os.path.join(path, file_name)
-        if os.path.exists(full_path) and os.access(full_path, os.X_OK):
-            return full_path
-    return None
+    return shutil.which(file_name)
 
 
 def human_readable_size(size, decimal_places=2):
@@ -850,23 +865,21 @@ def create_directories(outdir, base="predict"):
     """
     # create folder structure
     if not os.path.isdir(outdir):
-        os.makedirs(outdir)
-        os.makedirs(os.path.join(outdir, f"{base}_misc"))
-        os.makedirs(os.path.join(outdir, f"{base}_results"))
-        os.makedirs(os.path.join(outdir, "logfiles"))
+        os.makedirs(outdir, exist_ok=True)
+        os.makedirs(os.path.join(outdir, f"{base}_misc"), exist_ok=True)
+        os.makedirs(os.path.join(outdir, f"{base}_results"), exist_ok=True)
+        os.makedirs(os.path.join(outdir, "logfiles"), exist_ok=True)
     else:
-        if os.path.isdir(os.path.join(outdir, f"{base}_results")):
-            shutil.rmtree(os.path.join(outdir, f"{base}_results"))
-            os.makedirs(os.path.join(outdir, f"{base}_results"))
+        results_dir = os.path.join(outdir, f"{base}_results")
+        if os.path.isdir(results_dir):
+            shutil.rmtree(results_dir)
         # make sure subdirectories exist
-        dirs = [
+        for d in [
             os.path.join(outdir, f"{base}_misc"),
             os.path.join(outdir, "logfiles"),
-            os.path.join(outdir, f"{base}_results"),
-        ]
-        for d in dirs:
-            if not os.path.isdir(d):
-                os.makedirs(d)
+            results_dir,
+        ]:
+            os.makedirs(d, exist_ok=True)
     return (
         os.path.abspath(os.path.join(outdir, f"{base}_misc")),
         os.path.abspath(os.path.join(outdir, f"{base}_results")),
@@ -911,14 +924,8 @@ def checkfile(infile):
     """
     if infile and os.path.isfile(infile):
         filesize = os.stat(infile).st_size
-        if int(filesize) < 1:
-            return False
-        else:
-            return True
-    elif infile and os.path.islink(infile):
-        return True
-    else:
-        return False
+        return int(filesize) >= 1
+    return False
 
 
 def file_sha256(path):
@@ -1259,67 +1266,28 @@ def runSubprocess(
     def logoutput(logname, process_result):
         # stdout/stderr can be None or '', both evaluate to False, but '' != None
         if process_result.stdout:
-            logname(process.stdout)
+            logname(process_result.stdout)
         if process_result.stderr:
-            logname(process.stderr)
+            logname(process_result.stderr)
+
+    if isinstance(cmd, str):
+        cmd = shlex.split(cmd)
 
     # Log the command being executed
     try:
         if hasattr(logfile, "debug"):
             logfile.debug(" ".join(cmd))
         elif callable(logfile):
-            # For function-based loggers, just skip command logging
             pass
     except AttributeError:
         pass
+
+    proc_env = env if isinstance(env, dict) else None
     memory_stats = None
     with process_handle(stdout) as p_out, process_handle(
         stderr
     ) as p_error, process_handle(stdin, mode="r") as p_in:
-        if not env:
-            if monitor_memory:
-                # Use Popen for memory monitoring
-                process = subprocess.Popen(
-                    cmd,
-                    cwd=cwd,
-                    stdin=p_in,
-                    stdout=p_out,
-                    stderr=p_error,
-                    universal_newlines=True,
-                )
-                # Monitor memory usage
-                try:
-                    from .memory import MemoryMonitor
-
-                    monitor = MemoryMonitor()
-                    import threading
-                    def monitor_target():
-                        nonlocal memory_stats
-                        memory_stats = monitor.monitor_process(
-                            process, process_name or " ".join(cmd[:2])
-                        )
-
-                    t = threading.Thread(target=monitor_target)
-                    t.start()
-                    out, err = process.communicate()
-                    process.stdout = out
-                    process.stderr = err
-                    t.join()
-                except ImportError:
-                    # Fallback if memory module not available
-                    out, err = process.communicate()
-                    process.stdout = out
-                    process.stderr = err
-            else:
-                process = subprocess.run(
-                    cmd,
-                    cwd=cwd,
-                    stdin=p_in,
-                    stdout=p_out,
-                    stderr=p_error,
-                    universal_newlines=True,
-                )
-        else:
+        if monitor_memory:
             process = subprocess.Popen(
                 cmd,
                 cwd=cwd,
@@ -1327,125 +1295,109 @@ def runSubprocess(
                 stdout=p_out,
                 stderr=p_error,
                 universal_newlines=True,
-                env=env,
+                env=proc_env,
             )
-            if monitor_memory:
-                # Monitor memory usage
+            monitor_thread = None
+            try:
                 try:
                     from .memory import MemoryMonitor
 
                     monitor = MemoryMonitor()
-                    import threading
+
                     def monitor_target():
                         nonlocal memory_stats
                         memory_stats = monitor.monitor_process(
                             process, process_name or " ".join(cmd[:2])
                         )
 
-                    t = threading.Thread(target=monitor_target)
-                    t.start()
-                    out, err = process.communicate()
-                    process.stdout = out
-                    process.stderr = err
-                    t.join()
+                    monitor_thread = threading.Thread(
+                        target=monitor_target, daemon=True
+                    )
+                    monitor_thread.start()
                 except ImportError:
-                    # Fallback if memory module not available
-                    out, err = process.communicate()
-                    process.stdout = out
-                    process.stderr = err
-            else:
+                    pass
                 out, err = process.communicate()
                 process.stdout = out
                 process.stderr = err
+            except BaseException:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                raise
+            finally:
+                if monitor_thread is not None:
+                    monitor_thread.join(timeout=2.0)
+        else:
+            process = subprocess.run(
+                cmd,
+                cwd=cwd,
+                stdin=p_in,
+                stdout=p_out,
+                stderr=p_error,
+                universal_newlines=True,
+                env=proc_env,
+            )
     try:
         # Handle return code checking for both subprocess.run and subprocess.Popen
         if hasattr(process, "check_returncode"):
             process.check_returncode()  # subprocess.run case
         else:
-            # subprocess.Popen case - check returncode manually
             if process.returncode != 0:
                 raise subprocess.CalledProcessError(process.returncode, cmd)
 
         if not only_failed:
-            # Handle different logger types for output logging
             if output_filter is not None:
                 output_filter(logfile, process.stdout, process.stderr)
             elif hasattr(logfile, "debug"):
                 logoutput(logfile.debug, process)
             elif callable(logfile):
-                # For function-based loggers, skip detailed output logging
                 pass
         # Keep detailed memory stats out of the normal logger path.
         # Structured records are still written to the dedicated JSONL file below.
         if memory_stats:
-            # Also write to dedicated memory monitoring file
             try:
-                import os
-                import json
-                from datetime import datetime
-
-                # Try to determine the output directory from environment or current working directory
                 output_dir = os.environ.get("FUNANNOTATE2_OUTPUT_DIR", os.getcwd())
                 logs_dir = os.path.join(output_dir, "logfiles")
-
-                # Create logfiles directory if it doesn't exist
                 if not os.path.exists(logs_dir):
                     try:
-                        os.makedirs(logs_dir)
-                    except:
-                        logs_dir = output_dir  # Fallback to output directory
+                        os.makedirs(logs_dir, exist_ok=True)
+                    except OSError:
+                        logs_dir = output_dir
 
                 memory_log_file = os.path.join(
                     logs_dir, "predict-abinitio-memory-monitoring.jsonl"
                 )
 
-                # Extract additional metadata for prediction model improvement
                 tool_name = None
                 contig_length = None
                 contig_name = None
 
-                # Try to extract tool name from command
                 if cmd:
-                    cmd_str = " ".join(cmd)
-                    if "snap" in cmd_str.lower():
+                    cmd_str = " ".join(cmd).lower()
+                    if "snap" in cmd_str:
                         tool_name = "snap"
-                    elif "augustus" in cmd_str.lower():
+                    elif "augustus" in cmd_str:
                         tool_name = "augustus"
-                    elif "glimmerhmm" in cmd_str.lower():
+                    elif "glimmerhmm" in cmd_str:
                         tool_name = "glimmerhmm"
-                    elif "gmhmme3" in cmd_str.lower() or "genemark" in cmd_str.lower():
+                    elif "gmhmme3" in cmd_str or "genemark" in cmd_str:
                         tool_name = "genemark"
 
-                # Try to extract contig information from process name or command
-                if process_name:
-                    # Process names often contain contig file names like "snap-scaffold_1.fasta"
-                    if "-" in process_name and ".fasta" in process_name:
-                        parts = process_name.split("-", 1)
-                        if len(parts) > 1:
-                            contig_name = parts[1].replace(".fasta", "")
-
-                            # Try to get actual contig length if we can find the file
-                            for arg in cmd:
-                                if arg.endswith(".fasta") and contig_name in arg:
+                if process_name and "-" in process_name and ".fasta" in process_name:
+                    parts = process_name.split("-", 1)
+                    if len(parts) > 1:
+                        contig_name = parts[1].replace(".fasta", "")
+                        for arg in cmd:
+                            if arg.endswith(".fasta") and contig_name in arg:
+                                if os.path.exists(arg):
                                     try:
-                                        # Try to get actual contig length from the file
-                                        import os
+                                        from .memory import get_contig_length
 
-                                        if os.path.exists(arg):
-                                            try:
-                                                # Use the memory module's contig length function if available
-                                                from .memory import get_contig_length
+                                        contig_length = get_contig_length(arg)
+                                    except ImportError:
+                                        file_size = os.path.getsize(arg)
+                                        contig_length = int(file_size / 1.1)
 
-                                                contig_length = get_contig_length(arg)
-                                            except ImportError:
-                                                # Fallback: estimate from file size
-                                                file_size = os.path.getsize(arg)
-                                                # Rough estimate: FASTA files are ~1.1x sequence length
-                                                contig_length = int(file_size / 1.1)
-                                    except Exception:
-                                        pass
-
-                # Create a structured memory record with prediction-relevant metadata
                 memory_record = {
                     "timestamp": datetime.now().isoformat(),
                     "process_name": process_name or "subprocess",
@@ -1457,22 +1409,25 @@ def runSubprocess(
                     "memory_stats": memory_stats,
                 }
 
-                # Append to JSONL file (one JSON object per line)
+                line_to_write = json.dumps(memory_record) + "\n"
                 with open(memory_log_file, "a") as f:
-                    f.write(json.dumps(memory_record) + "\n")
+                    try:
+                        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                        f.write(line_to_write)
+                        f.flush()
+                    finally:
+                        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
             except Exception:
-                # Silently fail if we can't write to file
                 pass
     except subprocess.CalledProcessError as e:
-        # Handle error logging for different logger types
         if hasattr(logfile, "error"):
             logfile.error(f"CMD ERROR: {' '.join(cmd)}")
             logoutput(logfile.error, process)
         elif callable(logfile):
             logfile(f"CMD ERROR: {' '.join(cmd)}\n")
         if raise_not_exit:
-            raise (e)
+            raise e
         else:
             raise SystemExit(1)
 
@@ -1485,91 +1440,44 @@ def runThreadJob(func, argList, cpus=2, progress=True):
 
     This function utilizes a thread pool to execute a given function concurrently with
     multiple sets of arguments. It provides an optional progress indicator to track the
-    completion status of the tasks.
+    completion status of the tasks. All tasks complete and the executor is cleanly shut
+    down before returning.
 
     Parameters:
     - func (callable): The function to run concurrently.
-    - argList (list): A list of argument tuples to pass to the function.
-    - cpus (int, optional): Number of CPUs to use (default is 2).
+    - argList (list): A list of argument tuples/lists to pass to the function.
+    - cpus (int, optional): Number of worker threads to use (default is 2).
     - progress (bool, optional): Flag to show a progress indicator (default is True).
 
     Returns:
-    - list: A list of futures representing the result of each function call.
+    - list: A list of completed Future objects representing the result of each function call.
     """
-    # Global variables for thread job tracking
-    lock = None
-    tasks_total = 0
-
-    # simple progress indicator callback function
-    def _progress_indicator(future):
-        global tasks_failed, tasks_completed
-        # obtain the lock
-        with lock:
-            if future.cancelled():
-                tasks_failed += 1
-            elif future.exception():
-                tasks_failed += 1
-            else:
-                # update the counter
-                tasks_completed += 1
-            # report progress
-            sys.stdout.write(
-                f"  Progress: {tasks_completed}/{tasks_total} complete, {tasks_failed} failed, {tasks_total - tasks_completed} remaining        \r"
-            )
-            if (
-                tasks_total - tasks_completed == 0
-                and tasks_completed + tasks_failed == tasks_total
-            ):
-                sys.stdout.write("\r")
-
-    def _exit_threads(executor):
-        print("\nWrapping up, please wait...")
-
-        py_version = sys.version_info
-        if (py_version.major == 3) and (py_version.minor < 9):
-            # py versions less than 3.9
-            # Executor#shutdown does not accept
-            # cancel_futures keyword
-            # manually shutdown
-            # code taken from https://github.com/python/cpython/blob/3.9/Lib/concurrent/futures/thread.py#L210
-
-            # prevent new tasks from being submitted
-            executor.shutdown(wait=False)
-            while True:
-                # cancel all waiting tasks
-                try:
-                    work_item = executor._work_queue.get_nowait()
-
-                except queue.Empty:
-                    break
-
-                if work_item is not None:
-                    work_item.future.cancel()
-
-        else:
-            executor.shutdown(cancel_futures=True)
-
-        sys.exit(0)
-
-    # setup job here
-    # create a lock for the counter
     lock = Lock()
     tasks_total = len(argList)
     tasks_completed = 0
     tasks_failed = 0
 
+    def _progress_indicator(future):
+        nonlocal tasks_failed, tasks_completed
+        with lock:
+            if future.cancelled() or future.exception() is not None:
+                tasks_failed += 1
+            else:
+                tasks_completed += 1
+            remaining = tasks_total - tasks_completed - tasks_failed
+            sys.stdout.write(
+                f"  Progress: {tasks_completed}/{tasks_total} complete, {tasks_failed} failed, {remaining} remaining        \r"
+            )
+            if remaining == 0:
+                sys.stdout.write("\r")
+
     results = []
-    executor = ThreadPoolExecutor(max_workers=cpus + 4)
-    signal.signal(signal.SIGINT, lambda _sig, _frame: _exit_threads(executor))
-
-    # submit jobs to executor
-    for a in argList:
-        results.append(executor.submit(func, *a))
-
-    # add callback for progress
-    if progress:
-        for future in results:
-            future.add_done_callback(_progress_indicator)
+    with ThreadPoolExecutor(max_workers=max(1, cpus)) as executor:
+        for a in argList:
+            future = executor.submit(func, *a)
+            if progress:
+                future.add_done_callback(_progress_indicator)
+            results.append(future)
 
     return results
 
@@ -1580,37 +1488,31 @@ def runProcessJob(
     """
     Run multiple instances of a function in parallel using multiprocessing.
 
-    This function utilizes a multiprocessing pool to execute a given function in parallel
-    across multiple CPUs. It processes a list of inputs, where each input is passed as
-    arguments to the function. Results are collected and returned as a list.
+    Results are returned in submission order and worker exceptions are propagated.
 
     Parameters:
     - function (function): The function to be executed in parallel.
-    - inputList (list): A list of lists, where each inner list represents an input to the function.
+    - inputList (list): A list of argument lists/tuples (or single values).
     - cpus (int, optional): The number of CPUs to be used for parallel processing (default is 2).
     - monitor_memory (bool, optional): Whether to enable memory monitoring (default is False).
     - memory_limit_gb (float, optional): Memory limit in GB to adjust CPU count (default is None).
 
     Returns:
-    - list: A list containing the results of each function execution.
+    - list: A list containing the results of each function execution in input order.
     """
+    if not inputList:
+        return []
 
-    # Adjust CPU count based on memory constraints if specified
     if memory_limit_gb and monitor_memory:
         try:
             from .memory import get_system_memory_info, suggest_cpu_allocation
 
-            # Get system memory info
             memory_info = get_system_memory_info()
             if "error" not in memory_info:
-                # Estimate memory per process (rough estimate)
                 estimated_memory_per_process = 500  # MB default estimate
-
-                # Get CPU suggestion based on memory constraints
                 suggestion = suggest_cpu_allocation(
                     estimated_memory_per_process, memory_limit_gb, cpus
                 )
-
                 if suggestion["memory_limited"]:
                     original_cpus = cpus
                     cpus = suggestion["suggested_cpus"]
@@ -1624,40 +1526,14 @@ def runProcessJob(
         except ImportError:
             pass
 
-    # inputList here should be a list of lists with each input to function
-    def update(res):
-        results.append(res)
-
-    def handle_error(error):
-        print(f"Error: {error}", flush=True)
-
-    # Note: monitor_memory is now handled by the individual functions themselves
-    # No need to modify inputList here since functions receive monitor_memory as a parameter
-
-    actual_function = function
-
-    # setup pool
-    p = multiprocessing.Pool(cpus)
-    # setup results and split over cpus
-    results = []
-    for i in inputList:
-        if isinstance(i, (list, tuple)):
-            p.apply_async(
-                actual_function,
-                args=i,
-                callback=update,
-                error_callback=handle_error,
-            )
-        else:
-            p.apply_async(
-                actual_function,
-                args=(i,),
-                callback=update,
-                error_callback=handle_error,
-            )
-    p.close()
-    p.join()
-    return results
+    with multiprocessing.Pool(max(1, cpus)) as p:
+        async_results = []
+        for i in inputList:
+            if isinstance(i, (list, tuple)):
+                async_results.append(p.apply_async(function, args=i))
+            else:
+                async_results.append(p.apply_async(function, args=(i,)))
+        return [r.get() for r in async_results]
 
 
 def len_without_format(text):
@@ -1966,13 +1842,36 @@ def rename_gff_contigs(gff, output, contigHeaderMap):
     Returns:
     - None
     """
+    in_fasta = False
     with open(output, "w") as outfile:
         with open(gff, "r") as infile:
             for line in infile:
-                if line.startswith(">"):
-                    continue
-                if line.startswith("#"):
+                if in_fasta:
+                    if line.startswith(">"):
+                        header = line[1:].rstrip("\r\n")
+                        parts = header.split(None, 1)
+                        if parts and parts[0] in contigHeaderMap:
+                            new_id = contigHeaderMap[parts[0]]
+                            rest = f" {parts[1]}" if len(parts) > 1 else ""
+                            outfile.write(f">{new_id}{rest}\n")
+                        else:
+                            outfile.write(line)
+                    else:
+                        outfile.write(line)
+                elif line.startswith("##FASTA"):
+                    in_fasta = True
                     outfile.write(line)
+                elif line.startswith("##sequence-region"):
+                    parts = line.rstrip("\r\n").split()
+                    if len(parts) >= 2 and parts[1] in contigHeaderMap:
+                        parts[1] = contigHeaderMap[parts[1]]
+                        outfile.write(" ".join(parts) + "\n")
+                    else:
+                        outfile.write(line)
+                elif line.startswith("#"):
+                    outfile.write(line)
+                elif line.startswith(">"):
+                    continue
                 else:
                     cols = line.split("\t")
                     if cols[0] in contigHeaderMap:
@@ -1984,101 +1883,117 @@ def filter_and_write_gff3(
     input_gff, output_gff, min_protein_length=30, max_protein_length=30000, sort_features=False
 ):
     """
-    Filter gene models by protein length while writing GFF3 file.
+    Filter gene models by per-transcript protein length while writing GFF3 file.
 
-    This function reads a GFF3 file line by line, calculates protein length from CDS coordinates,
-    and only writes genes and their associated features if the protein length is within the
-    specified range [min_protein_length, max_protein_length].
+    Reads a GFF3 file gene-by-gene, computes protein length from 1-based inclusive
+    CDS coordinates per transcript (never summing across isoforms), keeps non-coding
+    genes intact, and preserves/sorts child features per transcript independently.
 
     Parameters:
     - input_gff (str): Path to the input GFF3 file.
     - output_gff (str): Path to the output GFF3 file.
     - min_protein_length (int): Minimum protein length in amino acids (default: 30).
     - max_protein_length (int): Maximum protein length in amino acids (default: 30000).
-    - sort_features (bool): If True, sort CDS/exon features for gfftk compatibility (default: False).
+    - sort_features (bool): If True, sort CDS/exon features within each transcript for gfftk compatibility (default: False).
 
     Returns:
     - dict: Dictionary with keys 'kept' and 'filtered' containing counts of genes.
     """
 
     def calculate_protein_length(cds_coords):
-        """Calculate protein length from CDS coordinates."""
+        """Calculate protein length from 1-based inclusive CDS coordinates."""
         if not cds_coords:
             return 0
-        # Sum up CDS lengths
-        total_cds_length = sum(end - start for start, end in cds_coords)
-        # Protein length is CDS length / 3
+        total_cds_length = sum(end - start + 1 for start, end in cds_coords)
         return total_cds_length // 3
 
-    def sort_gene_features(gene_lines, strand):
-        """
-        Sort gene features for gfftk compatibility.
-        Features are grouped by type (exons first, then CDS, then UTRs) and sorted by coordinate.
-        For minus strand genes, features within each group are in descending genomic order.
-        For plus strand genes, features within each group are in ascending genomic order.
-        """
+    def sort_child_features(feature_lines, strand):
+        """Sort child features of a single transcript by type and genomic order."""
         if not sort_features:
-            return gene_lines
-
-        # Separate features by type
-        gene_mrna_lines = []
+            return feature_lines
         exon_lines = []
         cds_lines = []
         utr_lines = []
         other_lines = []
-
-        for line in gene_lines:
-            cols = line.rstrip("\n").split("\t")
-            if len(cols) < 9:
-                continue
-            feature_type = cols[2]
-            start = int(cols[3])
-
-            if feature_type in ["gene", "mRNA", "transcript"]:
-                gene_mrna_lines.append(line)
-            elif feature_type == "exon":
+        for start, ftype, line in feature_lines:
+            if ftype == "exon":
                 exon_lines.append((start, line))
-            elif feature_type == "CDS":
+            elif ftype == "CDS":
                 cds_lines.append((start, line))
-            elif feature_type in ["five_prime_UTR", "three_prime_UTR"]:
+            elif ftype in ("five_prime_UTR", "three_prime_UTR"):
                 utr_lines.append((start, line))
             else:
                 other_lines.append((start, line))
-
-        # Sort each group by coordinate
-        # For minus strand: descending order (high to low)
-        # For plus strand: ascending order (low to high)
-        reverse_sort = (strand == "-")
+        reverse_sort = strand == "-"
         exon_lines.sort(key=lambda x: x[0], reverse=reverse_sort)
         cds_lines.sort(key=lambda x: x[0], reverse=reverse_sort)
         utr_lines.sort(key=lambda x: x[0], reverse=reverse_sort)
         other_lines.sort(key=lambda x: x[0], reverse=reverse_sort)
+        return (
+            exon_lines
+            + cds_lines
+            + utr_lines
+            + other_lines
+        )
 
-        # Reconstruct gene lines: gene/mRNA, then exons, then CDS, then UTRs, then others
-        result = gene_mrna_lines
-        result += [line for _, line in exon_lines]
-        result += [line for _, line in cds_lines]
-        result += [line for _, line in utr_lines]
-        result += [line for _, line in other_lines]
-        return result
-
-    # Track genes and their features
-    current_gene_id = None
-    current_gene_lines = []
-    current_cds_coords = []
-    current_strand = None
     genes_kept = 0
     genes_filtered = 0
+
+    def flush_gene(outfile, gene_line, gene_strand, transcripts, gene_direct_children):
+        nonlocal genes_kept, genes_filtered
+        if gene_line is None:
+            return
+
+        if not transcripts:
+            # Non-coding or transcript-less gene (e.g., tRNA/rRNA/ncRNA): preserve intact
+            outfile.write(gene_line)
+            for _, _, child_line in gene_direct_children:
+                outfile.write(child_line)
+            genes_kept += 1
+            return
+
+        kept_transcripts = []
+        for tid, tinfo in transcripts.items():
+            if tinfo["type"] in ("mRNA", "transcript") and tinfo["cds_coords"]:
+                prot_len = calculate_protein_length(tinfo["cds_coords"])
+                if min_protein_length <= prot_len <= max_protein_length:
+                    kept_transcripts.append(tinfo)
+            else:
+                # Non-coding transcript (no CDS, e.g., tRNA/rRNA/ncRNA)
+                kept_transcripts.append(tinfo)
+
+        if not kept_transcripts:
+            genes_filtered += 1
+            return
+
+        outfile.write(gene_line)
+        for _, _, child_line in gene_direct_children:
+            outfile.write(child_line)
+        for tinfo in kept_transcripts:
+            outfile.write(tinfo["line"])
+            children = sort_child_features(tinfo["children"], tinfo["strand"] or gene_strand)
+            if sort_features:
+                for _, child_line in children:
+                    outfile.write(child_line)
+            else:
+                for _, _, child_line in children:
+                    outfile.write(child_line)
+        genes_kept += 1
+
+    current_gene_line = None
+    current_gene_strand = None
+    current_transcripts = {}
+    current_direct_children = []
+    last_transcript_id = None
+    gene_counter = 0
 
     with open(output_gff, "w") as outfile:
         outfile.write("##gff-version 3\n")
 
         with open(input_gff, "r") as infile:
             for line in infile:
-                # Skip header lines
                 if line.startswith("#"):
                     continue
-
                 cols = line.rstrip("\n").split("\t")
                 if len(cols) < 9:
                     continue
@@ -2088,60 +2003,62 @@ def filter_and_write_gff3(
                 end = int(cols[4])
                 strand = cols[6]
 
-                # Parse attributes
-                attributes = cols[8]
                 attr_dict = {}
-                for attr in attributes.split(";"):
+                for attr in cols[8].split(";"):
                     if "=" in attr:
                         key, val = attr.split("=", 1)
                         attr_dict[key] = val
 
-                # Handle gene features
                 if feature_type == "gene":
-                    # Process previous gene if exists
-                    if current_gene_id is not None:
-                        protein_length = calculate_protein_length(current_cds_coords)
-                        if min_protein_length <= protein_length <= max_protein_length:
-                            # Sort features if requested
-                            sorted_lines = sort_gene_features(current_gene_lines, current_strand)
-                            for gene_line in sorted_lines:
-                                outfile.write(gene_line)
-                            genes_kept += 1
-                        else:
-                            genes_filtered += 1
+                    flush_gene(
+                        outfile,
+                        current_gene_line,
+                        current_gene_strand,
+                        current_transcripts,
+                        current_direct_children,
+                    )
+                    gene_counter += 1
+                    current_gene_line = line
+                    current_gene_strand = strand
+                    current_transcripts = {}
+                    current_direct_children = []
+                    last_transcript_id = None
 
-                    # Start new gene
-                    current_gene_id = attr_dict.get("ID")
-                    current_gene_lines = [line]
-                    current_cds_coords = []
-                    current_strand = strand
+                elif feature_type in ("mRNA", "transcript", "tRNA", "rRNA", "ncRNA", "lnc_RNA", "snRNA", "snoRNA"):
+                    if current_gene_line is not None:
+                        tid = attr_dict.get("ID") or f"_tx_{gene_counter}_{len(current_transcripts) + 1}"
+                        current_transcripts[tid] = {
+                            "type": feature_type,
+                            "line": line,
+                            "strand": strand,
+                            "cds_coords": [],
+                            "children": [],
+                        }
+                        last_transcript_id = tid
 
-                # Handle mRNA/transcript features
-                elif feature_type in ["mRNA", "transcript"]:
-                    if current_gene_id is not None:
-                        current_gene_lines.append(line)
+                else:
+                    if current_gene_line is None:
+                        continue
+                    parent_raw = attr_dict.get("Parent", "")
+                    parents = [p.strip() for p in parent_raw.split(",") if p.strip()]
+                    matched = [p for p in parents if p in current_transcripts]
+                    if not matched and last_transcript_id and not parents:
+                        matched = [last_transcript_id]
+                    if matched:
+                        for pid in matched:
+                            tinfo = current_transcripts[pid]
+                            tinfo["children"].append((start, feature_type, line))
+                            if feature_type == "CDS":
+                                tinfo["cds_coords"].append((start, end))
+                    else:
+                        current_direct_children.append((start, feature_type, line))
 
-                # Handle CDS features
-                elif feature_type == "CDS":
-                    if current_gene_id is not None:
-                        current_gene_lines.append(line)
-                        current_cds_coords.append((start, end))
-
-                # Handle other features (exon, etc.)
-                elif feature_type in ["exon", "five_prime_UTR", "three_prime_UTR"]:
-                    if current_gene_id is not None:
-                        current_gene_lines.append(line)
-
-        # Process last gene
-        if current_gene_id is not None:
-            protein_length = calculate_protein_length(current_cds_coords)
-            if min_protein_length <= protein_length <= max_protein_length:
-                # Sort features if requested
-                sorted_lines = sort_gene_features(current_gene_lines, current_strand)
-                for gene_line in sorted_lines:
-                    outfile.write(gene_line)
-                genes_kept += 1
-            else:
-                genes_filtered += 1
+        flush_gene(
+            outfile,
+            current_gene_line,
+            current_gene_strand,
+            current_transcripts,
+            current_direct_children,
+        )
 
     return {"kept": genes_kept, "filtered": genes_filtered}

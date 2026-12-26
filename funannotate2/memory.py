@@ -2,10 +2,9 @@ import json
 import os
 import psutil
 import subprocess
-import threading
 import time
 from collections import defaultdict
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Union
 
 from .utilities import human_readable_size
 
@@ -28,15 +27,12 @@ class MemoryMonitor:
         """
         self.sampling_interval = sampling_interval
         self.memory_stats = defaultdict(list)
-        self.prediction_data = defaultdict(list)
-        self._monitoring = False
-        self._monitor_thread = None
 
     def monitor_process(
         self, process: subprocess.Popen, process_name: str = "unknown"
     ) -> Dict[str, Union[float, int]]:
         """
-        Monitor memory usage of a subprocess in real-time.
+        Monitor memory usage of a subprocess in real-time using O(1) memory.
 
         Args:
             process: The subprocess.Popen object to monitor
@@ -47,69 +43,71 @@ class MemoryMonitor:
         """
         try:
             psutil_process = psutil.Process(process.pid)
-            memory_samples = []
-            start_time = time.time()
+            start_time = time.monotonic()
+            peak_rss = 0.0
+            peak_vms = 0.0
+            sum_rss = 0.0
+            sum_vms = 0.0
+            sample_count = 0
 
             # Monitor until process completes
             while process.poll() is None:
                 try:
-                    # Get memory info for the process and all its children
                     memory_info = psutil_process.memory_info()
-                    rss_mb = memory_info.rss / (1024 * 1024)  # Convert to MB
-                    vms_mb = memory_info.vms / (1024 * 1024)  # Convert to MB
+                    rss_mb = memory_info.rss / (1024 * 1024)
+                    vms_mb = memory_info.vms / (1024 * 1024)
 
-                    # Also check children processes
-                    children_rss = 0
-                    children_vms = 0
+                    children_rss = 0.0
+                    children_vms = 0.0
                     try:
-                        for child in psutil_process.children(recursive=True):
+                        children = psutil_process.children(recursive=True)
+                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                        children = []
+                    for child in children:
+                        try:
                             child_memory = child.memory_info()
                             children_rss += child_memory.rss / (1024 * 1024)
                             children_vms += child_memory.vms / (1024 * 1024)
-                    except (psutil.NoSuchProcess, psutil.AccessDenied):
-                        pass
+                        except (
+                            psutil.NoSuchProcess,
+                            psutil.AccessDenied,
+                            psutil.ZombieProcess,
+                        ):
+                            continue
 
                     total_rss = rss_mb + children_rss
                     total_vms = vms_mb + children_vms
-
-                    memory_samples.append(
-                        {
-                            "timestamp": time.time() - start_time,
-                            "rss_mb": total_rss,
-                            "vms_mb": total_vms,
-                        }
-                    )
+                    if total_rss > peak_rss:
+                        peak_rss = total_rss
+                    if total_vms > peak_vms:
+                        peak_vms = total_vms
+                    sum_rss += total_rss
+                    sum_vms += total_vms
+                    sample_count += 1
 
                     time.sleep(self.sampling_interval)
 
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    # Process might have ended
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                     break
 
-            # Calculate statistics
-            if memory_samples:
-                rss_values = [sample["rss_mb"] for sample in memory_samples]
-                vms_values = [sample["vms_mb"] for sample in memory_samples]
-
+            duration = time.monotonic() - start_time
+            if sample_count > 0:
                 stats = {
                     "process_name": process_name,
-                    "duration_seconds": time.time() - start_time,
-                    "peak_rss_mb": max(rss_values),
-                    "peak_vms_mb": max(vms_values),
-                    "avg_rss_mb": sum(rss_values) / len(rss_values),
-                    "avg_vms_mb": sum(vms_values) / len(vms_values),
-                    "sample_count": len(memory_samples),
-                    "samples": memory_samples,
+                    "duration_seconds": duration,
+                    "peak_rss_mb": peak_rss,
+                    "peak_vms_mb": peak_vms,
+                    "avg_rss_mb": sum_rss / sample_count,
+                    "avg_vms_mb": sum_vms / sample_count,
+                    "sample_count": sample_count,
+                    "samples": [],
                 }
-
-                # Store for future analysis
                 self.memory_stats[process_name].append(stats)
-
                 return stats
             else:
                 return {
                     "process_name": process_name,
-                    "duration_seconds": 0,
+                    "duration_seconds": duration,
                     "peak_rss_mb": 0,
                     "peak_vms_mb": 0,
                     "avg_rss_mb": 0,
@@ -143,11 +141,7 @@ def get_contig_length(contig_file: str) -> int:
     """
     try:
         with open(contig_file, "r") as f:
-            lines = f.readlines()
-            sequence_lines = [
-                line.strip() for line in lines if not line.startswith(">")
-            ]
-            return sum(len(line) for line in sequence_lines)
+            return sum(len(line.strip()) for line in f if not line.startswith(">"))
     except Exception:
         return 0
 
@@ -193,8 +187,8 @@ def predict_memory_usage(
     if tool not in base_memory:
         tool = "augustus"  # Default to augustus if unknown
 
-    # Convert contig length to MB (assuming 1 byte per base)
-    contig_mb = contig_length / (1024 * 1024)
+    # Convert contig length to Mbp (regression slopes are calibrated in MB/Mbp)
+    contig_mb = contig_length / 1_000_000.0
 
     # Simple linear prediction
     predicted_peak = base_memory[tool] + (memory_per_mb[tool] * contig_mb)
@@ -296,6 +290,9 @@ def estimate_total_memory_usage(
         "per_tool_totals": defaultdict(float),
     }
 
+    if not tools:
+        return total_estimates
+
     for contig in contigs:
         contig_length = get_contig_length(contig)
         contig_name = os.path.basename(contig)
@@ -315,21 +312,19 @@ def estimate_total_memory_usage(
                 "predicted_peak_with_margin_mb"
             ]
 
-        # For this contig, the peak would be the maximum across tools
-        contig_peak = max(
-            [
-                contig_estimates["tools"][tool]["predicted_peak_with_margin_mb"]
-                for tool in tools
-            ]
+        # For this contig, the peak is the maximum across tools
+        contig_raw_peak = max(
+            contig_estimates["tools"][tool]["predicted_peak_mb"] for tool in tools
         )
-        total_estimates["total_predicted_peak_mb"] += contig_peak
+        contig_peak = max(
+            contig_estimates["tools"][tool]["predicted_peak_with_margin_mb"]
+            for tool in tools
+        )
+        total_estimates["total_predicted_peak_mb"] += contig_raw_peak
+        total_estimates["total_predicted_with_margin_mb"] += contig_peak
 
         contig_estimates["contig_peak_mb"] = contig_peak
         total_estimates["per_contig_estimates"].append(contig_estimates)
-
-    total_estimates["total_predicted_with_margin_mb"] = total_estimates[
-        "total_predicted_peak_mb"
-    ]
 
     return total_estimates
 
@@ -373,9 +368,10 @@ def suggest_cpu_allocation(
         "usable_memory_mb": usable_memory_mb,
         "estimated_memory_per_process_mb": total_memory_estimate,
         "memory_utilization_percent": (
-            suggested_cpus * total_memory_estimate / usable_memory_mb
-        )
-        * 100,
+            (suggested_cpus * total_memory_estimate / usable_memory_mb) * 100
+            if usable_memory_mb > 0
+            else 0.0
+        ),
     }
 
 
