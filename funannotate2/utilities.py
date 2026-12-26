@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import threading
@@ -25,9 +26,6 @@ import requests
 from natsort import natsorted
 
 from .config import augustus_species, busco_taxonomy, env
-
-# disable insecure warning
-requests.packages.urllib3.disable_warnings()
 
 
 def merge_coordinates(intervals):
@@ -177,11 +175,10 @@ def get_odb_version(downloads_json_file):
 
 def ensure_busco_lineage(species, logger):
     """
-    Ensure the BUSCO lineage `<species>_<odb_version>` is present under
-    BUSCO_DOWNLOAD_PATH, falling back to FUNANNOTATE2_DB if not, downloading
-    and extracting it from the URL in downloads.json if missing. The check
-    is a no-op when the directory already exists, so callers can invoke this
-    idempotently.
+    Ensure the BUSCO lineage is present under BUSCO_DOWNLOAD_PATH, falling back
+    to FUNANNOTATE2_DB if not, downloading and extracting it from the URL in
+    downloads_v2.json if missing. The check is a no-op when the directory
+    already exists, so callers can invoke this idempotently.
 
     Parameters:
     - species (str): BUSCO lineage species name (e.g. "fungi", "aspergillus").
@@ -191,12 +188,24 @@ def ensure_busco_lineage(species, logger):
     - str: Absolute path to the lineage directory.
 
     Raises:
-    - SystemExit(1): If the directory could not be made present after the
-      download/extract attempt.
+    - SystemExit(1): If the lineage is unknown or could not be made present
+      after the download/extract attempt.
     """
     downloads_json = os.path.join(os.path.dirname(__file__), "downloads_v2.json")
-    odb_version = get_odb_version(downloads_json)
-    lineage_name = f"{species}_{odb_version}"
+    download_urls = load_json(downloads_json)
+    busco_map = download_urls.get("busco", {})
+    if species not in busco_map:
+        logger.critical(
+            f"Unknown BUSCO lineage '{species}'. Valid lineages are listed in {downloads_json}."
+        )
+        raise SystemExit(1)
+
+    busco_entry = busco_map[species]
+    if len(busco_entry) > 1 and busco_entry[1]:
+        lineage_name = busco_entry[1]
+    else:
+        odb_version = get_odb_version(downloads_json)
+        lineage_name = f"{species}_{odb_version}"
 
     busco_dir_path = (
         env.get("BUSCO_DOWNLOAD_PATH")
@@ -220,17 +229,16 @@ def ensure_busco_lineage(species, logger):
         return alt_lineages_path
 
     os.makedirs(busco_dir_path, exist_ok=True)
-    download_urls = load_json(downloads_json)
-    busco_url = download_urls["busco"][species][0]
+    busco_url = busco_entry[0]
     busco_tgz = os.path.join(busco_dir_path, os.path.basename(busco_url))
     logger.info(f"Downloading {lineage_name} model from {busco_url}")
     download(busco_url, busco_tgz, wget=False)
     if os.path.isfile(busco_tgz):
-        runSubprocess(
-            ["tar", "-zxf", os.path.basename(busco_tgz)],
-            logger,
-            cwd=busco_dir_path,
-        )
+        with tarfile.open(busco_tgz, "r:gz") as tar:
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(path=busco_dir_path, filter="data")
+            else:
+                tar.extractall(path=busco_dir_path)
         if os.path.isdir(busco_model_path):
             os.remove(busco_tgz)
     if not os.path.isdir(busco_model_path):
@@ -245,7 +253,9 @@ def download(url, name, wget=False, timeout=60, retries=3):
     """
     Download a file from a given URL with improved error handling and retries.
 
-    This function tries HTTPS first, then falls back to FTP if needed.
+    This function tries HTTPS first, then falls back to FTP if needed. Downloads
+    are written to a ``.part`` temporary file and atomically moved into place on
+    completion.
 
     Parameters:
     - url (str): The URL of the file to download.
@@ -257,19 +267,20 @@ def download(url, name, wget=False, timeout=60, retries=3):
     Returns:
     None
     """
+    part_file = name + ".part"
+
     if wget:
-        # download with wget
         cmd = [
             "wget",
             "-O",
-            name,
-            "--no-check-certificate",
+            part_file,
             "-t",
             str(retries),
             "-c",
             url,
         ]
-        subprocess.call(cmd)
+        subprocess.run(cmd, check=True)
+        os.replace(part_file, name)
         return
 
     file_name = name
@@ -279,65 +290,66 @@ def download(url, name, wget=False, timeout=60, retries=3):
     while attempt < retries:
         try:
             headers = {}
-            existing_size = 0
-            if os.path.exists(file_name):
-                existing_size = os.path.getsize(file_name)
-
             # Send HEAD request to check remote size and Range support
             remote_size = None
             try:
                 # Use a smaller timeout for HEAD to avoid hanging
-                with requests.head(url, timeout=10, allow_redirects=True, verify=False) as head_resp:
+                with requests.head(
+                    url, timeout=10, allow_redirects=True
+                ) as head_resp:
                     if head_resp.status_code == 200:
                         remote_size = int(head_resp.headers.get("Content-Length", 0))
             except Exception:
                 pass
 
-            # If local file matches remote size, download is complete
-            if remote_size and existing_size == remote_size:
-                return
+            # If final local file matches remote size, download is complete
+            if remote_size and os.path.exists(file_name):
+                if os.path.getsize(file_name) == remote_size:
+                    return
 
-            # If local file is larger than remote size, overwrite from scratch
-            if remote_size and existing_size > remote_size:
-                try:
-                    os.remove(file_name)
-                except Exception:
-                    pass
-                existing_size = 0
+            existing_size = 0
+            if os.path.exists(part_file):
+                existing_size = os.path.getsize(part_file)
+                if remote_size and existing_size > remote_size:
+                    try:
+                        os.remove(part_file)
+                    except OSError:
+                        pass
+                    existing_size = 0
 
-            # If we have a partially downloaded file, try range request
+            # If we have a partially downloaded .part file, try range request
             if existing_size > 0:
                 headers["Range"] = f"bytes={existing_size}-"
 
-            # Use requests for HTTP/HTTPS
-            with requests.get(url, stream=True, timeout=timeout, verify=False, headers=headers) as r:
+            # Use requests for HTTP/HTTPS with TLS verification enabled
+            with requests.get(
+                url, stream=True, timeout=timeout, headers=headers
+            ) as r:
                 if r.status_code == 206:
                     write_mode = "ab"
                 elif r.status_code == 416:
-                    # Range Not Satisfiable (might be fully downloaded or server error)
-                    # Delete the file and start from scratch to be safe
+                    # Range Not Satisfiable — restart cleanly into .part
                     try:
-                        os.remove(file_name)
-                    except Exception:
+                        os.remove(part_file)
+                    except OSError:
                         pass
-                    existing_size = 0
-                    headers.pop("Range", None)
-                    with requests.get(url, stream=True, timeout=timeout, verify=False) as r_retry:
+                    with requests.get(url, stream=True, timeout=timeout) as r_retry:
                         r_retry.raise_for_status()
-                        with open(file_name, "wb") as f:
+                        with open(part_file, "wb") as f:
                             for chunk in r_retry.iter_content(chunk_size=8192):
                                 if chunk:
                                     f.write(chunk)
+                    os.replace(part_file, file_name)
                     return
                 else:
                     write_mode = "wb"
 
                 r.raise_for_status()  # Raise an exception for HTTP errors
-                with open(file_name, write_mode) as f:
+                with open(part_file, write_mode) as f:
                     for chunk in r.iter_content(chunk_size=8192):
                         if chunk:  # filter out keep-alive chunks
                             f.write(chunk)
-            # If we get here, download was successful
+            os.replace(part_file, file_name)
             return
         except requests.exceptions.RequestException as e:
             attempt += 1
@@ -377,16 +389,13 @@ def _download_ftp(url, file_name, timeout=60):
     - bool: True if download was successful, False otherwise.
     """
     try:
-        # Set a socket timeout for FTP connections
-        socket.setdefaulttimeout(timeout)
-
         # Create a temporary file first to avoid partial downloads
         temp_file = file_name + ".tmp"
 
         u = None
         f = None
         try:
-            u = urlopen(url)
+            u = urlopen(url, timeout=timeout)
             f = open(temp_file, "wb")
             block_sz = 8192
             while True:
@@ -403,10 +412,8 @@ def _download_ftp(url, file_name, timeout=60):
                 u.close()
                 u = None
 
-            # Rename temp file to final file
-            if os.path.exists(file_name):
-                os.remove(file_name)
-            os.rename(temp_file, file_name)
+            # Atomically replace final file
+            os.replace(temp_file, file_name)
 
             print(f"FTP download successful: {url}")
             return True
@@ -478,7 +485,7 @@ def lookup_taxonomy(name):
     encoded_name = urllib.parse.quote(name, safe="")
     url = "https://taxonomy.jgi.doe.gov/stax/name/"
     try:
-        resp = requests.get(url + encoded_name, timeout=30, verify=False)
+        resp = requests.get(url + encoded_name, timeout=30)
         if resp.status_code != 200:
             return False
         payload = resp.json()

@@ -4,7 +4,7 @@ import argparse
 import os
 import sys
 
-from .__init__ import __version__
+from . import __version__
 from .annotate import annotate
 from .clean import clean
 from .database import species
@@ -350,7 +350,7 @@ def train_subparser(subparsers):
     group = subparsers.add_parser(
         "train",
         description="Gene model training from automated training of ab initio gene prediction algorithms:|n",
-        help="Train ab intio gene prediction algorithms.",
+        help="Train ab initio gene prediction algorithms.",
         formatter_class=MyHelpFormatter,
         add_help=False,
     )
@@ -527,7 +527,7 @@ def clean_subparser(subparsers):
 def annotate_subparser(subparsers):
     group = subparsers.add_parser(
         "annotate",
-        description="Add functional annotate to gene models|n",
+        description="Add functional annotation to gene models|n",
         help="Add functional annotation to gene models.",
         formatter_class=MyHelpFormatter,
         add_help=False,
@@ -659,6 +659,7 @@ def species_subparser(subparsers):
         "-f",
         "--format",
         default="table",
+        choices=["table", "json"],
         help="Format to show existing species in",
     )
     other_args = group.add_argument_group("Other arguments")

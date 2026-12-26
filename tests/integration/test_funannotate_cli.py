@@ -5,12 +5,15 @@ Integration tests for the funannotate2 command-line interface.
 import os
 import shutil
 import subprocess
+import sys
 
 import pytest
 
 
 def run_command(command):
     """Run a command and return the output."""
+    if command.startswith("python "):
+        command = f"{sys.executable} {command[len('python '):]}"
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
@@ -75,10 +78,6 @@ class TestFunannotateCLI:
         assert "usage:" in stdout
         assert "compare" in stdout
 
-    @pytest.mark.skipif(
-        not shutil.which("table2asn"),
-        reason="table2asn is not installed or not in PATH",
-    )
     def test_clean_command(self, test_data_dir, tmp_path):
         """Test the clean command with a small FASTA file."""
         # Create a test FASTA file
@@ -106,10 +105,6 @@ class TestFunannotateCLI:
             assert "some description" not in content
             assert "another description" not in content
 
-    @pytest.mark.skipif(
-        not shutil.which("table2asn"),
-        reason="table2asn is not installed or not in PATH",
-    )
     def test_clean_command_with_minlen(self, test_data_dir, tmp_path):
         """Test the clean command with minimum length filtering."""
         # Create a test FASTA file

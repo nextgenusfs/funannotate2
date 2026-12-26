@@ -3,12 +3,13 @@ import hashlib
 import io
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
-import re
-import xml.etree.cElementTree as cElementTree
-from urllib.request import urlopen
+import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
+from urllib.request import urlopen
 
 import pyhmmer
 import requests
@@ -21,14 +22,25 @@ from .utilities import checkfile, download, load_json
 VALID_AA_RE = re.compile(r"^[ACDEFGHIKLMNPQRSTVWYBXZJUO*]+$", re.IGNORECASE)
 
 
+def _get_db_dir():
+    return env.get("FUNANNOTATE2_DB") or os.environ.get("FUNANNOTATE2_DB")
+
+
+def _save_dbinfo(database_file, dbinfo):
+    tmp_file = f"{database_file}.tmp"
+    with open(tmp_file, "w") as dbfile:
+        json.dump(dbinfo, dbfile, indent=2)
+    os.replace(tmp_file, database_file)
+
+
 def get_remote_last_modified(url, timeout=10):
     """Return 'YYYY-MM-DD' from the HTTP Last-Modified header, or None."""
     try:
-        r = requests.head(url, allow_redirects=True, timeout=timeout)
-        r.raise_for_status()
-        lm = r.headers.get("Last-Modified")
-        if lm:
-            return parsedate_to_datetime(lm).strftime("%Y-%m-%d")
+        with requests.head(url, allow_redirects=True, timeout=timeout) as r:
+            r.raise_for_status()
+            lm = r.headers.get("Last-Modified")
+            if lm:
+                return parsedate_to_datetime(lm).strftime("%Y-%m-%d")
     except Exception:
         pass
     return None
@@ -59,27 +71,27 @@ def install(args):
     log = logger.info
     system_info(log)
 
-    if not env["FUNANNOTATE2_DB"]:
+    db_dir = _get_db_dir()
+    if not db_dir:
         logger.error(
             "Backend database location $FUNANNOTATE2_DB environment variable has not been defined."
         )
-        return
+        finishLogging(log, vars(sys.modules[__name__])["__name__"])
+        raise SystemExit(1)
 
     # now get databases and ensure folders exist
-    if not os.path.isdir(env["FUNANNOTATE2_DB"]):
-        os.makedirs(env["FUNANNOTATE2_DB"])
+    os.makedirs(db_dir, exist_ok=True)
     logger.info(
-        f"The backend database location is from the $FUNANNOTATE2_DB env variable: {env['FUNANNOTATE2_DB']}"
+        f"The backend database location is from the $FUNANNOTATE2_DB env variable: {db_dir}"
     )
-    if not os.path.isdir(os.path.join(env["FUNANNOTATE2_DB"], "pretrained")):
-        os.makedirs(os.path.join(env["FUNANNOTATE2_DB"], "pretrained"))
+    os.makedirs(os.path.join(db_dir, "pretrained"), exist_ok=True)
 
     global today
     today = datetime.datetime.today().strftime("%Y-%m-%d")
 
     # pull the database JSON file
     # if text file with DB info is in database folder, parse into Dictionary
-    DatabaseFile = os.path.join(env["FUNANNOTATE2_DB"], "funannotate-db-info.json")
+    DatabaseFile = os.path.join(db_dir, "funannotate-db-info.json")
     dbinfo = {}
     if checkfile(DatabaseFile):
         dbinfo = load_json(DatabaseFile)
@@ -111,10 +123,9 @@ def install(args):
             "No databases specified for installation. Use -d/--db to specify databases to install."
         )
         finishLogging(log, vars(sys.modules[__name__])["__name__"])
-        return
+        raise SystemExit(1)
 
     # Proceed with installation
-    db2install = []
     if "all" in args.db:
         db2install = [
             "merops",
@@ -130,18 +141,19 @@ def install(args):
     else:
         db2install = args.db
 
-    # load download links from gitlab if possible, need to change this when merge into master
+    # load download links from GitHub if possible
     global DBURL
     try:
         logger.info("Retrieving download links from GitHub Repo")
-        DBURL = json.loads(
-            requests.get(
-                "https://raw.githubusercontent.com/nextgenusfs/funannotate2/main/funannotate2/downloads_v2.json"
-            ).text
-        )["downloads"]
-    except:  # noqa: E722
-        logger.error(
-            "Unable to download links from GitHub, using local copy from funannotate2"
+        resp = requests.get(
+            "https://raw.githubusercontent.com/nextgenusfs/funannotate2/main/funannotate2/downloads_v2.json",
+            timeout=15,
+        )
+        resp.raise_for_status()
+        DBURL = resp.json()["downloads"]
+    except Exception as e:
+        logger.warning(
+            f"Unable to download links from GitHub ({e}), using local copy from funannotate2"
         )
         DBURL = load_json(os.path.join(os.path.dirname(__file__), "downloads_v2.json"))[
             "downloads"
@@ -157,230 +169,54 @@ def install(args):
             "--force option is passed, will re-download all database and re-format"
         )
 
+    db_dispatch = {
+        "uniprot": ("UniProtKB/Swiss-Prot database", "uniprot-release", uniprotDB),
+        "mito": ("NCBI RefSeq mitochondrial database", "mito-release", mitoDB),
+        "merops": ("MEROPS protease database", "merops", meropsDB),
+        "dbCAN": ("dbCAN database", "dbCAN", dbCANDB),
+        "pfam": ("Pfam-A database", "pfam-log", pfamDB),
+        "go": ("Gene Ontology database", "go", goDB),
+        "interpro": ("InterPro database", "interpro-tsv", interproDB),
+        "mibig": ("MiBiG database", "mibig", mibigDB),
+        "gene2product": ("Gene2Product database", "gene2product", curatedDB),
+    }
+
     # now go through installdbs and download/update/etc
     for x in db2install:
-        if x == "uniprot":
+        if x not in db_dispatch:
+            logger.warning(f"Unknown database '{x}', skipping.")
+            continue
+        label, md5_url_key, installer_fn = db_dispatch[x]
+        data = dbinfo.get(x) or {}
+        if args.force is True:
             data = {}
-            if "uniprot" in dbinfo:
-                data = dbinfo.get("uniprot")
-            if args.force is True:
+        elif args.update is True and "md5" in data:
+            check = remote_md5_updated(DBURL.get(md5_url_key), data["md5"])
+            if check is None:
+                logger.warning(
+                    f"Unable to verify remote checksum for {label}; keeping existing database"
+                )
+            elif check is not False:
+                logger.info(
+                    f"{label} checksum suggests an update: existing={data['md5']} remote={check}"
+                )
                 data = {}
-            elif args.update is True and "md5" in data:
-                check = remote_md5_updated(DBURL.get("uniprot-release"), data["md5"])
-                if check is not False:
-                    logger.info(
-                        f"UniProtKB checksum suggests an update: existing={data['md5']} remote={check}"
-                    )
-                    data = {}
-                else:
-                    logger.info("No change detected in UniProtKB/Swiss-Prot database")
-            # if its empty then need to run it
-            if not data:
-                data = uniprotDB(wget=args.wget)
-                dbinfo["uniprot"] = data
-
-        elif x == "mito":
-            data = {}
-            if "mito" in dbinfo:
-                data = dbinfo.get("mito")
-            if args.force is True:
-                data = {}
-            elif args.update is True and "md5" in data:
-                check = remote_md5_updated(DBURL.get("mito-release"), data["md5"])
-                if check is not False:
-                    logger.info(
-                        f"UniProtKB checksum suggests an update: existing={data['md5']} remote={check}"
-                    )
-                    data = {}
-                else:
-                    logger.info("No change detected in UniProtKB/Swiss-Prot database")
-            # if its empty then need to run it
-            if not data:
-                data = mitoDB(wget=args.wget)
-                dbinfo["mito"] = data
-
-        elif x == "merops":
-            data = {}
-            if "merops" in dbinfo:
-                data = dbinfo.get("merops")
-            if args.force is True:
-                data = {}
-            elif args.update is True and "md5" in data:
-                check = remote_md5_updated(DBURL.get("merops"), data["md5"])
-                if check is not False:
-                    logger.info(
-                        f"MEROPS checksum suggests an update: existing={data['md5']} remote={check}"
-                    )
-                    data = {}
-                else:
-                    logger.info("No change detected in MEROPS protease database")
-            # if its empty then need to run it
-            if not data:
-                data = meropsDB(wget=args.wget)
-                dbinfo["merops"] = data
-
-        elif x == "dbCAN":
-            data = {}
-            if "dbCAN" in dbinfo:
-                data = dbinfo.get("dbCAN")
-            if args.force is True:
-                data = {}
-            elif args.update is True and "md5" in data:
-                check = remote_md5_updated(DBURL.get("dbCAN"), data["md5"])
-                if check is not False:
-                    logger.info(
-                        f"dbCAN checksum suggests an update: existing={data['md5']} remote={check}"
-                    )
-                    data = {}
-                else:
-                    logger.info("No change detected in dbCAN database")
-            # if its empty then need to run it
-            if not data:
-                data = dbCANDB(wget=args.wget)
-                dbinfo["dbCAN"] = data
-
-        elif x == "pfam":
-            data = {}
-            if "pfam" in dbinfo:
-                data = dbinfo.get("pfam")
-            if args.force is True:
-                data = {}
-            elif args.update is True and "md5" in data:
-                check = remote_md5_updated(DBURL.get("pfam-log"), data["md5"])
-                if check is not False:
-                    logger.info(
-                        f"Pfam-A checksum suggests an update: existing={data['md5']} remote={check}"
-                    )
-                    data = {}
-                else:
-                    logger.info("No change detected in Pfam-A database")
-            # if its empty then need to run it
-            if not data:
-                data = pfamDB(wget=args.wget)
-                dbinfo["pfam"] = data
-
-        elif x == "go":
-            data = {}
-            if "go" in dbinfo:
-                data = dbinfo.get("go")
-            if args.force is True:
-                data = {}
-            elif args.update is True and "md5" in data:
-                check = remote_md5_updated(DBURL.get("go"), data["md5"])
-                if check is not False:
-                    logger.info(
-                        f"GO-OBO checksum suggests an update: existing={data['md5']} remote={check}"
-                    )
-                    data = {}
-                else:
-                    logger.info("No change detected in Gene Ontology database")
-            # if its empty then need to run it
-            if not data:
-                data = goDB(wget=args.wget)
-                dbinfo["go"] = data
-
-        elif x == "interpro":
-            data = {}
-            if "interpro" in dbinfo:
-                data = dbinfo.get("interpro")
-            if args.force is True:
-                data = {}
-            elif args.update is True and "md5" in data:
-                check = remote_md5_updated(DBURL.get("interpro-tsv"), data["md5"])
-                if check is not False:
-                    logger.info(
-                        f"InterPro checksum suggests an update: existing={data['md5']} remote={check}"
-                    )
-                    data = {}
-                else:
-                    logger.info("No change detected in InterPro database")
-            # if its empty then need to run it
-            if not data:
-                data = interproDB(wget=args.wget)
-                dbinfo["interpro"] = data
-
-        elif x == "mibig":
-            data = {}
-            if "mibig" in dbinfo:
-                data = dbinfo.get("mibig")
-            if args.force is True:
-                data = {}
-            elif args.update is True and "md5" in data:
-                check = remote_md5_updated(DBURL.get("mibig"), data["md5"])
-                if check is not False:
-                    logger.info(
-                        f"MiBig checksum suggests an update: existing={data['md5']} remote={check}"
-                    )
-                    data = {}
-                else:
-                    logger.info("No change detected in MiBiG database")
-            # if its empty then need to run it
-            if not data:
-                data = mibigDB(wget=args.wget)
-                dbinfo["mibig"] = data
-
-        elif x == "gene2product":
-            data = {}
-            if "gene2product" in dbinfo:
-                data = dbinfo.get("gene2product")
-            if args.force is True:
-                data = {}
-            elif args.update is True and "md5" in data:
-                check = remote_md5_updated(DBURL.get("gene2product"), data["md5"])
-                if check is not False:
-                    logger.info(
-                        f"Gene2Product checksum suggests an update: existing={data['md5']} remote={check}"
-                    )
-                    data = {}
-                else:
-                    logger.info("No change detected in Gene2Product database")
-            # if its empty then need to run it
-            if not data:
-                data = curatedDB(wget=args.wget)
-                dbinfo["gene2product"] = data
+            else:
+                logger.info(f"No change detected in {label}")
+        # if its empty then need to run it
+        if not data:
+            data = installer_fn(wget=args.wget)
+            dbinfo[x] = data
+            _save_dbinfo(DatabaseFile, dbinfo)
 
     # for now just output database file as json
     logger.info(f"Database installation complete:\n{json.dumps(dbinfo, indent=2)}")
 
-    # write the database json file
-    with open(DatabaseFile, "w") as dbfile:
-        json.dump(dbinfo, dbfile, indent=2)
+    # write the database json file atomically
+    _save_dbinfo(DatabaseFile, dbinfo)
 
     # finish
     finishLogging(log, vars(sys.modules[__name__])["__name__"])
-
-
-def calcmd5(file):
-    """
-    Calculate the MD5 hash value of a file.
-
-    This function reads the contents of a specified file in binary mode and calculates
-    its MD5 hash value. The hash is returned as a hexadecimal string.
-
-    Parameters:
-    - file (str): The path to the file to calculate the MD5 hash for.
-
-    Returns:
-    - str: The MD5 hash value of the file.
-    """
-    md5local = None
-    with open(file, "rb") as infile:
-        data = infile.read()
-        md5local = hashlib.md5(data).hexdigest()
-    return md5local
-
-
-def calcmd5remote_original(url, max_file_size=100 * 1024 * 1024):
-    remote = urlopen(url)
-    hash = hashlib.md5()
-    total_read = 0
-    while True:
-        data = remote.read(4096)
-        total_read += 4096
-        if not data or total_read > max_file_size:
-            break
-        hash.update(data)
-    return hash.hexdigest()
 
 
 def calcmd5remote(url, timeout=60):
@@ -394,91 +230,85 @@ def calcmd5remote(url, timeout=60):
     - timeout (int, optional): Timeout in seconds for the request (default is 60).
 
     Returns:
-    - str: The MD5 hash value or a header-based identifier of the file.
+    - str or None: The MD5 hash value / header-based identifier of the file, or None on error.
     """
     # Try HTTPS first
     try:
         # First try to get headers only, which is much faster
-        response = requests.head(url, timeout=timeout, verify=False)
-        response.raise_for_status()
+        with requests.head(url, timeout=timeout, allow_redirects=True) as response:
+            response.raise_for_status()
 
-        # Check if we have ETag or Last-Modified headers
-        etag = response.headers.get("ETag")
-        if etag:
-            # Remove quotes if present
-            return etag.strip("\"'")
+            # Check if we have ETag or Last-Modified headers
+            etag = response.headers.get("ETag")
+            if etag:
+                # Remove quotes if present
+                return etag.strip("\"'")
 
-        last_modified = response.headers.get("Last-Modified")
-        if last_modified:
-            # Use Last-Modified as a proxy for content
-            return hashlib.md5(last_modified.encode()).hexdigest()
+            last_modified = response.headers.get("Last-Modified")
+            if last_modified:
+                # Use Last-Modified as a proxy for content
+                return hashlib.md5(last_modified.encode()).hexdigest()
 
         # If we don't have useful headers, fall back to sampling the file
-        response = requests.get(url, stream=True, timeout=timeout, verify=False)
-        response.raise_for_status()
+        with requests.get(url, stream=True, timeout=timeout) as response:
+            response.raise_for_status()
 
-        hash = hashlib.md5()
-        total_read = 0
-        max_sample = 1024 * 1024  # 1MB sample
+            hash_obj = hashlib.md5()
+            total_read = 0
+            max_sample = 1024 * 1024  # 1MB sample
 
-        for chunk in response.iter_content(chunk_size=4096):
-            if not chunk:
-                break
-            total_read += len(chunk)
-            hash.update(chunk)
-            if total_read >= max_sample:
-                break
+            for chunk in response.iter_content(chunk_size=4096):
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                hash_obj.update(chunk)
+                if total_read >= max_sample:
+                    break
 
-        return hash.hexdigest()
+            return hash_obj.hexdigest()
 
     except requests.exceptions.RequestException as e:
         print(f"HTTPS request failed: {str(e)}")
 
         # If HTTPS fails and the URL is using HTTPS to access an FTP server, try direct FTP
-        if "ftp." in url and url.startswith("https://"):
+        if url and "ftp." in url and url.startswith("https://"):
             try:
-                # Convert HTTPS URL to FTP URL
                 ftp_url = url.replace("https://", "ftp://")
                 print(f"Trying FTP fallback: {ftp_url}")
 
-                import socket
-                from urllib.request import urlopen
+                with urlopen(ftp_url, timeout=timeout) as remote:
+                    hash_obj = hashlib.md5()
+                    total_read = 0
+                    max_sample = 1024 * 1024  # 1MB sample
 
-                # Set a socket timeout for FTP connections
-                socket.setdefaulttimeout(timeout)
+                    while True:
+                        data = remote.read(4096)
+                        if not data or total_read >= max_sample:
+                            break
+                        total_read += len(data)
+                        hash_obj.update(data)
 
-                remote = urlopen(ftp_url)
-                hash = hashlib.md5()
-                total_read = 0
-                max_sample = 1024 * 1024  # 1MB sample
-
-                while True:
-                    data = remote.read(4096)
-                    if not data or total_read >= max_sample:
-                        break
-                    total_read += len(data)
-                    hash.update(data)
-
-                return hash.hexdigest()
+                    return hash_obj.hexdigest()
             except Exception as ftp_e:
                 print(f"FTP fallback also failed: {str(ftp_e)}")
 
-        # Return a placeholder value that won't match any real MD5
-        return "ERROR_CALCULATING_MD5"
+        return None
 
 
 def remote_md5_updated(url, md5):
     newmd5 = calcmd5remote(url)
+    if newmd5 is None:
+        return None
     if newmd5 == md5:
         return False
-    else:
-        return newmd5
+    return newmd5
 
 
 def meropsDB(wget=False):
-    fasta = os.path.join(env["FUNANNOTATE2_DB"], "meropsscan.lib")
-    filtered = os.path.join(env["FUNANNOTATE2_DB"], "merops.formatted.fa")
-    database = os.path.join(env["FUNANNOTATE2_DB"], "merops.dmnd")
+    db_dir = _get_db_dir()
+    fasta = os.path.join(db_dir, "meropsscan.lib")
+    filtered = os.path.join(db_dir, "merops.formatted.fa")
+    database = os.path.join(db_dir, "merops.dmnd")
     logger.info("Downloading Merops database")
     for x in [fasta, filtered, database]:
         if checkfile(x):
@@ -537,7 +367,7 @@ def meropsDB(wget=False):
 
     cmd = ["diamond", "makedb", "--in", "merops.formatted.fa", "--db", "merops"]
     logger.info(f"Building diamond database: {' '.join(cmd)}")
-    subprocess.check_call(cmd, cwd=os.path.join(env["FUNANNOTATE2_DB"]))
+    subprocess.run(cmd, cwd=db_dir, check=True)
     num_records = countfasta(filtered)
     return {
         "type": "diamond",
@@ -550,9 +380,10 @@ def meropsDB(wget=False):
 
 
 def uniprotDB(wget=False):
-    fasta = os.path.join(env["FUNANNOTATE2_DB"], "uniprot_sprot.fasta")
-    database = os.path.join(env["FUNANNOTATE2_DB"], "uniprot.dmnd")
-    versionfile = os.path.join(env["FUNANNOTATE2_DB"], "uniprot.release-date.txt")
+    db_dir = _get_db_dir()
+    fasta = os.path.join(db_dir, "uniprot_sprot.fasta")
+    database = os.path.join(db_dir, "uniprot.dmnd")
+    versionfile = os.path.join(db_dir, "uniprot.release-date.txt")
     # remove existing files if they exist
     logger.info("Downloading UniProtKB/Swiss-Prot database")
     for x in [fasta, fasta + ".gz", versionfile, database]:
@@ -562,9 +393,10 @@ def uniprotDB(wget=False):
     md5 = calcmd5remote(DBURL.get("uniprot-release"))
     download(DBURL.get("uniprot"), fasta + ".gz", wget=wget)
     download(DBURL.get("uniprot-release"), versionfile, wget=wget)
-    subprocess.call(
+    subprocess.run(
         ["gunzip", "-f", "uniprot_sprot.fasta.gz"],
-        cwd=os.path.join(env["FUNANNOTATE2_DB"]),
+        cwd=db_dir,
+        check=True,
     )
     unidate = ""
     univers = ""
@@ -579,7 +411,7 @@ def uniprotDB(wget=False):
     # build diamond database
     cmd = ["diamond", "makedb", "--in", "uniprot_sprot.fasta", "--db", "uniprot"]
     logger.info(f"Building diamond database: {' '.join(cmd)}")
-    subprocess.call(cmd, cwd=os.path.join(env["FUNANNOTATE2_DB"]))
+    subprocess.run(cmd, cwd=db_dir, check=True)
     num_records = countfasta(fasta)
     return {
         "type": "diamond",
@@ -592,14 +424,17 @@ def uniprotDB(wget=False):
 
 
 def dbCANDB(wget=False):
-    hmm = os.path.join(env["FUNANNOTATE2_DB"], "dbCAN.hmm")
-    familyinfo = os.path.join(env["FUNANNOTATE2_DB"], "dbCAN-fam-HMMs.txt")
-    versionfile = os.path.join(env["FUNANNOTATE2_DB"], "dbCAN.changelog.txt")
+    db_dir = _get_db_dir()
+    hmm = os.path.join(db_dir, "dbCAN.hmm")
+    familyinfo = os.path.join(db_dir, "dbCAN-fam-HMMs.txt")
+    versionfile = os.path.join(db_dir, "dbCAN.changelog.txt")
     logger.info("Downloading dbCAN database")
-    # delete existintg
-    for f in os.listdir(env["FUNANNOTATE2_DB"]):
+    # delete existing files only (skip subdirectories)
+    for f in os.listdir(db_dir):
         if f.startswith("dbCAN."):
-            os.remove(os.path.join(env["FUNANNOTATE2_DB"], f))
+            path = os.path.join(db_dir, f)
+            if os.path.isfile(path):
+                os.remove(path)
     # get md5 remote to store so update works properly
     md5 = calcmd5remote(DBURL.get("dbCAN"))
     # download data
@@ -611,8 +446,6 @@ def dbCANDB(wget=False):
     local_changelog = os.path.join(local_resources_dir, "dbCAN.changelog.txt")
 
     if os.path.exists(local_fam) and os.path.exists(local_changelog):
-        import shutil
-
         try:
             shutil.copy(local_fam, familyinfo)
             shutil.copy(local_changelog, versionfile)
@@ -629,12 +462,13 @@ def dbCANDB(wget=False):
     dbdate = ""
     dbvers = ""
     with io.open(versionfile, encoding="utf8", errors="ignore") as infile:
-        head = [next(infile) for x in range(2)]
+        head = [next(infile) for _ in range(2)]
     dbdate = head[1].replace("# ", "").rstrip()
     dbvers = head[0].split(" ")[-1].rstrip()
     dbdate = datetime.datetime.strptime(dbdate, "%m/%d/%Y").strftime("%Y-%m-%d")
     logger.info("Creating dbCAN HMM database and pressing with pyhmmer")
-    num_records = pyhmmer.hmmer.hmmpress(pyhmmer.plan7.HMMFile(hmm), hmm)
+    with pyhmmer.plan7.HMMFile(hmm) as hmm_file:
+        num_records = pyhmmer.hmmer.hmmpress(hmm_file, hmm)
     return {
         "type": "hmmer3",
         "db": hmm,
@@ -646,34 +480,30 @@ def dbCANDB(wget=False):
 
 
 def pfamDB(wget=False):
-    hmm = os.path.join(env["FUNANNOTATE2_DB"], "Pfam-A.hmm")
-    familyinfo = os.path.join(env["FUNANNOTATE2_DB"], "Pfam-A.clans.tsv")
-    versionfile = os.path.join(env["FUNANNOTATE2_DB"], "Pfam.version")
-    # delete previous if exists
-    for f in os.listdir(env["FUNANNOTATE2_DB"]):
+    db_dir = _get_db_dir()
+    hmm = os.path.join(db_dir, "Pfam-A.hmm")
+    familyinfo = os.path.join(db_dir, "Pfam-A.clans.tsv")
+    versionfile = os.path.join(db_dir, "Pfam.version")
+    # delete previous files only (skip subdirectories)
+    for f in os.listdir(db_dir):
         if f.startswith("Pfam"):
-            os.remove(os.path.join(env["FUNANNOTATE2_DB"], f))
+            path = os.path.join(db_dir, f)
+            if os.path.isfile(path):
+                os.remove(path)
     logger.info("Downloading Pfam database")
     # get md5 remote to store so update works properly
     md5 = calcmd5remote(DBURL.get("pfam-log"))
     download(DBURL.get("pfam"), hmm + ".gz", wget=wget)
     download(DBURL.get("pfam-tsv"), familyinfo + ".gz", wget=wget)
     download(DBURL.get("pfam-log"), versionfile + ".gz", wget=wget)
-    subprocess.call(
-        ["gunzip", "-f", "Pfam-A.hmm.gz"], cwd=os.path.join(env["FUNANNOTATE2_DB"])
-    )
-    subprocess.call(
-        ["gunzip", "-f", "Pfam-A.clans.tsv.gz"],
-        cwd=os.path.join(env["FUNANNOTATE2_DB"]),
-    )
-    subprocess.call(
-        ["gunzip", "-f", "Pfam.version.gz"], cwd=os.path.join(env["FUNANNOTATE2_DB"])
-    )
+    subprocess.run(["gunzip", "-f", "Pfam-A.hmm.gz"], cwd=db_dir, check=True)
+    subprocess.run(["gunzip", "-f", "Pfam-A.clans.tsv.gz"], cwd=db_dir, check=True)
+    subprocess.run(["gunzip", "-f", "Pfam.version.gz"], cwd=db_dir, check=True)
     num_records = 0
     pfamdate = ""
     pfamvers = ""
-    with io.open(versionfile, encoding="utf8", errors="ignore") as input:
-        for line in input:
+    with io.open(versionfile, encoding="utf8", errors="ignore") as infile:
+        for line in infile:
             if line.startswith("Pfam release"):
                 pfamvers = line.split(": ")[-1].rstrip()
             if line.startswith("Pfam-A families"):
@@ -681,20 +511,25 @@ def pfamDB(wget=False):
             if line.startswith("Date"):
                 pfamdate = line.split(": ")[-1].rstrip()
     logger.info("Creating Pfam HMM database and pressing with pyhmmer")
-    actual_recs = pyhmmer.hmmer.hmmpress(pyhmmer.plan7.HMMFile(hmm), hmm)
-    assert actual_recs == num_records
+    with pyhmmer.plan7.HMMFile(hmm) as hmm_file:
+        actual_recs = pyhmmer.hmmer.hmmpress(hmm_file, hmm)
+    if num_records and actual_recs != num_records:
+        raise RuntimeError(
+            f"Pfam HMM count mismatch: expected {num_records}, pressed {actual_recs}"
+        )
     return {
         "type": "hmmer3",
         "db": hmm,
         "version": pfamvers,
         "date": pfamdate,
-        "n_records": num_records,
+        "n_records": num_records or actual_recs,
         "md5": md5,
     }
 
 
 def goDB(wget=False):
-    goOBO = os.path.join(env["FUNANNOTATE2_DB"], "go.obo")
+    db_dir = _get_db_dir()
+    goOBO = os.path.join(db_dir, "go.obo")
     logger.info("Downloading GO Ontology database")
     for x in [goOBO]:
         if checkfile(x):
@@ -721,8 +556,9 @@ def goDB(wget=False):
 
 
 def mibigDB(wget=False):
-    fasta = os.path.join(env["FUNANNOTATE2_DB"], "mibig.fa")
-    database = os.path.join(env["FUNANNOTATE2_DB"], "mibig.dmnd")
+    db_dir = _get_db_dir()
+    fasta = os.path.join(db_dir, "mibig.fa")
+    database = os.path.join(db_dir, "mibig.dmnd")
     logger.info("Downloading MiBIG Secondary Metabolism database")
     for x in [fasta, database]:
         if checkfile(x):
@@ -733,8 +569,7 @@ def mibigDB(wget=False):
     version = os.path.basename(DBURL.get("mibig")).split("_")[-1].replace(".fasta", "")
     cmd = ["diamond", "makedb", "--in", "mibig.fa", "--db", "mibig"]
     logger.info(f"Building diamond database: {' '.join(cmd)}")
-    subprocess.call(cmd, cwd=os.path.join(env["FUNANNOTATE2_DB"]))
-    # runSubprocess(cmd, os.path.join(env['FUNANNOTATE2_DB']), logger)
+    subprocess.run(cmd, cwd=db_dir, check=True)
     num_records = countfasta(fasta)
     return {
         "type": "diamond",
@@ -747,9 +582,10 @@ def mibigDB(wget=False):
 
 
 def mitoDB(wget=False):
-    mitoFA = os.path.join(env["FUNANNOTATE2_DB"], "mito.refseq.fasta")
-    mitoMMI = os.path.join(env["FUNANNOTATE2_DB"], "mito.mmi")
-    mitoREF = os.path.join(env["FUNANNOTATE2_DB"], "mito.refseq.version")
+    db_dir = _get_db_dir()
+    mitoFA = os.path.join(db_dir, "mito.refseq.fasta")
+    mitoMMI = os.path.join(db_dir, "mito.mmi")
+    mitoREF = os.path.join(db_dir, "mito.refseq.version")
     logger.info("Downloading NCBI RefSeq mitochondrial genomes")
     for x in [mitoFA, mitoMMI, mitoREF]:
         if checkfile(x):
@@ -762,7 +598,7 @@ def mitoDB(wget=False):
         version = infile.readline().strip()
     # now create mmi database
     cmd = ["minimap2", "-x", "asm20", "-d", mitoMMI, mitoFA]
-    subprocess.call(cmd, cwd=os.path.join(env["FUNANNOTATE2_DB"]))
+    subprocess.run(cmd, cwd=db_dir, check=True)
     num_records = countfasta(mitoFA)
     # we can delete the fasta as not needed
     if checkfile(mitoFA):
@@ -778,8 +614,9 @@ def mitoDB(wget=False):
 
 
 def interproDB(wget=False):
-    iprXML = os.path.join(env["FUNANNOTATE2_DB"], "interpro.xml")
-    iprTSV = os.path.join(env["FUNANNOTATE2_DB"], "interpro.tsv")
+    db_dir = _get_db_dir()
+    iprXML = os.path.join(db_dir, "interpro.xml")
+    iprTSV = os.path.join(db_dir, "interpro.tsv")
     logger.info("Downloading InterProScan Mapping file")
     for x in [iprXML, iprTSV, iprXML + ".gz"]:
         if checkfile(x):
@@ -788,28 +625,38 @@ def interproDB(wget=False):
     md5 = calcmd5remote(DBURL.get("interpro-tsv"))
     download(DBURL.get("interpro"), iprXML + ".gz", wget=wget)
     download(DBURL.get("interpro-tsv"), iprTSV, wget=wget)
-    subprocess.call(
-        ["gunzip", "-f", "interpro.xml.gz"], cwd=os.path.join(env["FUNANNOTATE2_DB"])
-    )
+    subprocess.run(["gunzip", "-f", "interpro.xml.gz"], cwd=db_dir, check=True)
     num_records = ""
     version = ""
     iprdate = ""
     xml_done = False
-    for event, elem in cElementTree.iterparse(iprXML):
+    for _event, elem in ET.iterparse(iprXML):
         if elem.tag == "release":
             for x in list(elem):
-                if x.attrib["dbname"] == "INTERPRO":
+                if x.attrib.get("dbname") == "INTERPRO":
                     num_records = int(x.attrib["entry_count"])
                     version = x.attrib["version"]
                     iprdate = x.attrib["file_date"]
                     xml_done = True
                     break
+            elem.clear()
             if xml_done:
                 break
-    try:
-        iprdate = datetime.datetime.strptime(iprdate, "%d-%b-%y").strftime("%Y-%m-%d")
-    except ValueError:
-        iprdate = datetime.datetime.strptime(iprdate, "%d-%b-%Y").strftime("%Y-%m-%d")
+        elif elem.tag != "dbinfo":
+            elem.clear()
+    if iprdate:
+        parsed_date = None
+        for fmt in ("%d-%b-%y", "%d-%b-%Y"):
+            try:
+                parsed_date = datetime.datetime.strptime(iprdate, fmt).strftime(
+                    "%Y-%m-%d"
+                )
+                break
+            except ValueError:
+                continue
+        iprdate = parsed_date or today
+    else:
+        iprdate = today
     return {
         "type": "xml",
         "db": iprXML,
@@ -821,8 +668,9 @@ def interproDB(wget=False):
 
 
 def curatedDB(wget=False):
-    curatedFile = os.path.join(env["FUNANNOTATE2_DB"], "ncbi_cleaned_gene_products.txt")
-    logger.info("Downloaded curated gene names and product descriptions")
+    db_dir = _get_db_dir()
+    curatedFile = os.path.join(db_dir, "ncbi_cleaned_gene_products.txt")
+    logger.info("Downloading curated gene names and product descriptions")
     for x in [curatedFile]:
         if checkfile(x):
             os.remove(x)
@@ -834,18 +682,31 @@ def curatedDB(wget=False):
     version = ""
     with io.open(curatedFile, encoding="utf8", errors="ignore") as infile:
         for line in infile:
+            stripped = line.strip()
+            if not stripped:
+                continue
             if line.startswith("#version"):
                 version = line.split(" ")[-1].rstrip()
             elif line.startswith("#Date"):
                 curdate = line.split(" ")[-1].rstrip()
+            elif line.startswith("#"):
+                continue
             else:
                 num_records += 1
-    curdate = datetime.datetime.strptime(curdate, "%m-%d-%Y").strftime("%Y-%m-%d")
+    if curdate:
+        try:
+            curdate = datetime.datetime.strptime(curdate, "%m-%d-%Y").strftime(
+                "%Y-%m-%d"
+            )
+        except ValueError:
+            curdate = today
+    else:
+        curdate = today
     return {
         "type": "text",
         "db": curatedFile,
         "version": version,
-        "date": today,
+        "date": curdate,
         "n_records": num_records,
         "md5": md5,
     }

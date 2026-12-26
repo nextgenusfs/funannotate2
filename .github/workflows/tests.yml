@@ -111,7 +111,7 @@ jobs:
 
     - name: Run unit tests
       run: |
-        pytest tests/unit/ -v --ignore=tests/unit/test_database_urls.py --cov=funannotate2 --cov-report=xml
+        pytest tests/unit/ tests/test_*.py -v --ignore=tests/unit/test_database_urls.py --cov=funannotate2 --cov-report=xml
       shell: bash -l {0}
 
     - name: Run integration tests without external dependencies

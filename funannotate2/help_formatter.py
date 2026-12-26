@@ -28,9 +28,12 @@ class MyParser(argparse.ArgumentParser):
     """
 
     def error(self, message):
-        if len(sys.argv) == 2:  # if a command was given but nothing else
+        if (
+            self._subparsers is None
+            and "the following arguments are required:" in message
+        ):
             self.print_help(file=sys.stderr)
-            sys.exit(2)
+            self.exit(2, f"\n{self.prog}: error: {message}\n")
         else:
             super().error(message)
 
@@ -44,9 +47,10 @@ class MyHelpFormatter(argparse.HelpFormatter):
 
     def __init__(self, prog):
         terminal_width = shutil.get_terminal_size().columns
-        os.environ["COLUMNS"] = str(terminal_width)
         max_help_position = min(max(24, terminal_width // 3), 40)
-        super().__init__(prog, max_help_position=max_help_position)
+        super().__init__(
+            prog, max_help_position=max_help_position, width=terminal_width
+        )
 
     def _get_help_string(self, action):
         """
@@ -54,7 +58,21 @@ class MyHelpFormatter(argparse.HelpFormatter):
         help text.
         """
         help_text = action.help
-        if action.default != argparse.SUPPRESS and action.default is not None:
+        if help_text is None:
+            return ""
+        if (
+            action.default != argparse.SUPPRESS
+            and action.default is not None
+            and not isinstance(
+                action,
+                (
+                    argparse._StoreTrueAction,
+                    argparse._StoreFalseAction,
+                    argparse._CountAction,
+                ),
+            )
+            and not isinstance(action.default, bool)
+        ):
             if "default" not in help_text.lower():
                 help_text += " (default: {})".format(action.default)
             elif "default: DEFAULT" in help_text:

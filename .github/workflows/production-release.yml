@@ -107,6 +107,8 @@ jobs:
     needs: [validate-tag, update-citation]
     runs-on: ubuntu-latest
     if: needs.validate-tag.outputs.tag_exists == 'false' && github.event.inputs.create_tag == 'true'
+    permissions:
+      contents: write
 
     steps:
     - uses: actions/checkout@v4
@@ -185,8 +187,10 @@ jobs:
           echo "⚠️ PyPI upload failed - this is expected if version already exists"
           echo "Checking if version exists on PyPI..."
 
-          # Check if package exists on PyPI
-          if curl -s "https://pypi.org/pypi/funannotate2/${{ needs.validate-tag.outputs.tag }}/json" | grep -q "Not Found"; then
+          # Check if package exists on PyPI (strip leading 'v' if present)
+          VERSION="${{ needs.validate-tag.outputs.tag }}"
+          VERSION="${VERSION#v}"
+          if curl -s "https://pypi.org/pypi/funannotate2/${VERSION}/json" | grep -q "Not Found"; then
             echo "❌ Version does not exist on PyPI - this is a real error"
             exit 1
           else

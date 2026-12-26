@@ -292,16 +292,17 @@ class TestDownload:
             "https://example.com/file.txt",
             stream=True,
             timeout=60,
-            verify=False,
             headers={},
         )
+        assert not (tmp_path / "test_file.txt.part").exists()
 
     @patch("funannotate2.utilities.requests.get")
     @patch("funannotate2.utilities.requests.head")
     def test_download_resume(self, mock_head, mock_get, tmp_path):
         """Test resuming a partial download using range requests."""
         dest = tmp_path / "test_file.txt"
-        dest.write_bytes(b"01234")  # Partial file of 5 bytes
+        part = tmp_path / "test_file.txt.part"
+        part.write_bytes(b"01234")  # Partial file of 5 bytes
 
         # Mock requests.head
         mock_head_resp = MagicMock()
@@ -318,12 +319,12 @@ class TestDownload:
         download("https://example.com/file.txt", str(dest))
 
         assert dest.exists()
+        assert not part.exists()
         assert dest.read_bytes() == b"0123456789"
         mock_get.assert_called_once_with(
             "https://example.com/file.txt",
             stream=True,
             timeout=60,
-            verify=False,
             headers={"Range": "bytes=5-"},
         )
 
@@ -368,6 +369,14 @@ class TestEnsureBuscoLineage:
             str(f2_db),
         )
         monkeypatch.setattr("funannotate2.utilities.get_odb_version", lambda _: "odb12")
+        monkeypatch.setattr(
+            "funannotate2.utilities.load_json",
+            lambda _: {
+                "busco": {
+                    "fungi": ["https://example.com/fungi_odb12.tar.gz", "fungi_odb12"]
+                }
+            },
+        )
 
         logger = MagicMock()
         result = ensure_busco_lineage("fungi", logger)
@@ -390,6 +399,14 @@ class TestEnsureBuscoLineage:
             False,
         )
         monkeypatch.setattr("funannotate2.utilities.get_odb_version", lambda _: "odb12")
+        monkeypatch.setattr(
+            "funannotate2.utilities.load_json",
+            lambda _: {
+                "busco": {
+                    "fungi": ["https://example.com/fungi_odb12.tar.gz", "fungi_odb12"]
+                }
+            },
+        )
 
         logger = MagicMock()
         result = ensure_busco_lineage("fungi", logger)
@@ -415,17 +432,27 @@ class TestEnsureBuscoLineage:
             str(f2_db),
         )
         monkeypatch.setattr("funannotate2.utilities.get_odb_version", lambda _: "odb12")
+        monkeypatch.setattr(
+            "funannotate2.utilities.load_json",
+            lambda _: {
+                "busco": {
+                    "fungi": ["https://example.com/fungi_odb12.tar.gz", "fungi_odb12"]
+                }
+            },
+        )
 
         logger = MagicMock()
         result = ensure_busco_lineage("fungi", logger)
         assert result == str(lineage_dir)
 
-    @patch("funannotate2.utilities.runSubprocess")
     @patch("funannotate2.utilities.download")
     def test_downloads_and_creates_busco_download_path_dir_when_missing(
-        self, mock_download, mock_run_subproc, tmp_path, monkeypatch
+        self, mock_download, tmp_path, monkeypatch
     ):
         """Creates BUSCO_DOWNLOAD_PATH directory and extracts lineage into it when missing."""
+        import io
+        import tarfile
+
         busco_cache = tmp_path / "new_busco_cache"
 
         monkeypatch.setitem(
@@ -441,22 +468,25 @@ class TestEnsureBuscoLineage:
         monkeypatch.setattr("funannotate2.utilities.get_odb_version", lambda _: "odb12")
         monkeypatch.setattr(
             "funannotate2.utilities.load_json",
-            lambda _: {"busco": {"fungi": ["https://example.com/fungi_odb12.tar.gz"]}},
+            lambda _: {
+                "busco": {
+                    "fungi": ["https://example.com/fungi_odb12.tar.gz", "fungi_odb12"]
+                }
+            },
         )
 
         def fake_download(url, dest, wget=False):
-            with open(dest, "wb") as f:
-                f.write(b"dummy")
-
-        def fake_extract(cmd, logger, cwd=None):
-            os.makedirs(os.path.join(cwd, "fungi_odb12"), exist_ok=True)
+            with tarfile.open(dest, "w:gz") as tar:
+                data = b"name=fungi_odb12\n"
+                info = tarfile.TarInfo(name="fungi_odb12/dataset.cfg")
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
 
         mock_download.side_effect = fake_download
-        mock_run_subproc.side_effect = fake_extract
 
         logger = MagicMock()
         result = ensure_busco_lineage("fungi", logger)
         assert result == str(busco_cache / "fungi_odb12")
-        assert (busco_cache / "fungi_odb12").is_dir()
+        assert (busco_cache / "fungi_odb12" / "dataset.cfg").is_file()
         assert not (busco_cache / "fungi_odb12.tar.gz").exists()
 

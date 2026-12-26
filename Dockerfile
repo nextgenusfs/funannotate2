@@ -24,7 +24,7 @@ RUN apt-get update && \
 
 # Copy only what's needed for the pixi install + the local funannotate2 source
 # referenced by `funannotate2 = { path = "." }` in pixi.toml.
-COPY pixi.toml pixi.lock pyproject.toml setup.py README.md LICENSE ./
+COPY pixi.toml pixi.lock pyproject.toml README.md LICENSE ./
 COPY funannotate2 ./funannotate2
 
 # Force pytantan's generic-only build (no SSE4/AVX2/NEON). The fork's
@@ -33,7 +33,7 @@ COPY funannotate2 ./funannotate2
 # safe on Rosetta 2 (Apple Silicon) and pre-Haswell x86_64 servers.
 ENV CMAKE_ARGS="-DPYTANTAN_DISABLE_SIMD=ON"
 
-RUN pixi lock && pixi install --locked
+RUN pixi install --locked
 
 # Verify pytantan was built without SIMD backends. Two independent checks:
 #   (a) No avx*/sse4*/neon* platform module .so files should exist.

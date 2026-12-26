@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "funannotate2"
 version = "26.12.21"
-description = "Funannotate2: eukarytoic genome annotation pipeline"
+description = "Funannotate2: eukaryotic genome annotation pipeline"
 readme = {file = "README.md", content-type = "text/markdown"}
 authors = [
     {name = "Jon Palmer", email = "nextgenusfs@gmail.com"}
@@ -51,8 +51,9 @@ include = [
   "funannotate2/downloads.json",
   "funannotate2/downloads_v2.json",
   "funannotate2/resources/*",
+  "funannotate2/data/*",
   "README.md",
-  "LICENSE.md"
+  "LICENSE"
 ]
 exclude = [
   "tests/*",

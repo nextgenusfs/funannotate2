@@ -12,3 +12,9 @@ annotations.txt
 debug_*.fa
 debug_*.gff3
 quick_genemark_prediction_test.sh
+*.fxi
+scratch/
+anno/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/

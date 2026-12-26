@@ -13,6 +13,9 @@ on:
 jobs:
   check-urls:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
     
     steps:
     - uses: actions/checkout@v4
@@ -40,11 +43,11 @@ jobs:
           const title = '🔗 Database URLs are unreachable';
           const body = `## Database URL Check Failed
 
-          The automated weekly check for database URLs has failed. One or more URLs in \`funannotate2/downloads.json\` are not reachable.
+          The automated weekly check for database URLs has failed. One or more URLs in \`funannotate2/downloads_v2.json\` are not reachable.
 
           **Workflow run:** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
-          Please check the workflow logs for details on which URLs are failing and update \`funannotate2/downloads.json\` accordingly.
+          Please check the workflow logs for details on which URLs are failing and update \`funannotate2/downloads_v2.json\` accordingly.
 
           ### Common causes:
           - Database has moved to a new URL

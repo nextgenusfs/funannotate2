@@ -21,4 +21,11 @@ htmlcov
 .pixi
 MEMORY_MONITORING.md
 TESTING.md
+*.fxi
+scratch
+anno
+debug_*.fa
+debug_*.gff3
+output.json
+annotations.txt
 

@@ -1,30 +1,43 @@
 import os
 
+def resolve_env(environ=None):
+    """Resolve funannotate2 environment variables, treating empty strings as unset."""
+    if environ is None:
+        environ = os.environ
+    resolved = {
+        "AUGUSTUS_CONFIG": False,
+        "AUGUSTUS_BASE": False,
+        "FUNANNOTATE2_DB": False,
+        "BUSCO_DOWNLOAD_PATH": False,
+    }
+
+    f2_db = environ.get("FUNANNOTATE2_DB")
+    if f2_db:
+        resolved["FUNANNOTATE2_DB"] = f2_db
+
+    aug_cfg = environ.get("AUGUSTUS_CONFIG_PATH")
+    if aug_cfg:
+        resolved["AUGUSTUS_CONFIG"] = aug_cfg
+
+    aug_cfg_override = environ.get("AUGUSTUS_CONFIG")
+    if aug_cfg_override:
+        resolved["AUGUSTUS_CONFIG"] = aug_cfg_override
+
+    if resolved["AUGUSTUS_CONFIG"]:
+        norm_cfg = os.path.normpath(resolved["AUGUSTUS_CONFIG"])
+        scripts_dir = os.path.join(os.path.dirname(norm_cfg), "scripts")
+        if os.path.isdir(scripts_dir):
+            resolved["AUGUSTUS_BASE"] = scripts_dir
+
+    busco_path = environ.get("BUSCO_DOWNLOAD_PATH")
+    if busco_path:
+        resolved["BUSCO_DOWNLOAD_PATH"] = busco_path
+
+    return resolved
+
+
 # parse env variables
-env = {
-    "AUGUSTUS_CONFIG": False,
-    "AUGUSTUS_BASE": False,
-    "FUNANNOTATE2_DB": False,
-    "BUSCO_DOWNLOAD_PATH": False,
-}
-
-if "FUNANNOTATE2_DB" in os.environ:
-    env["FUNANNOTATE2_DB"] = os.environ["FUNANNOTATE2_DB"]
-
-if "AUGUSTUS_CONFIG_PATH" in os.environ:
-    env["AUGUSTUS_CONFIG"] = os.environ["AUGUSTUS_CONFIG_PATH"]
-
-if "AUGUSTUS_CONFIG" in os.environ:
-    env["AUGUSTUS_CONFIG"] = os.environ["AUGUSTUS_CONFIG"]
-
-if env["AUGUSTUS_CONFIG"]:
-    if os.path.isdir(os.path.join(os.path.dirname(env["AUGUSTUS_CONFIG"]), "scripts")):
-        env["AUGUSTUS_BASE"] = os.path.join(
-            os.path.dirname(env["AUGUSTUS_CONFIG"]), "scripts"
-        )
-
-if "BUSCO_DOWNLOAD_PATH" in os.environ:
-    env["BUSCO_DOWNLOAD_PATH"] = os.environ["BUSCO_DOWNLOAD_PATH"]
+env = resolve_env()
 
 
 augustus_species = {
@@ -1746,9 +1759,7 @@ busco_taxonomy = {
         "kingdom": "Metazoa",
         "phylum": "Arthropoda",
         "class": "Insecta",
-        "order": "Blattodea",
-        "family": "Corydiidae",
-        "genus": "Polyphaga",
+        "order": "Coleoptera",
     },
     "polyporaceae": {
         "superkingdom": "Eukaryota",
