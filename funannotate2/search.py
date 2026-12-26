@@ -12,7 +12,26 @@ from buscolite.busco import runbusco
 from natsort import natsorted
 
 from .config import env
+from .name_cleaner import capfirst, morethanXnumbers, number_present
 from .utilities import checkfile
+
+_UNIPROT_TAG_RE = re.compile(r"\s+(OS|OX|GN|PE|SV)=")
+_VALID_GENE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{2,}")
+_DB_KEY_MAP = {
+    "ec_number": "EC_number",
+    "go_term": "go_terms",
+    "go_terms": "go_terms",
+    "dbxref": "db_xref",
+    "db_xref": "db_xref",
+}
+
+
+def _get_db_dir():
+    """Return FUNANNOTATE2_DB path if configured, else None."""
+    db_dir = env.get("FUNANNOTATE2_DB") or os.environ.get("FUNANNOTATE2_DB")
+    if isinstance(db_dir, str) and db_dir:
+        return db_dir
+    return None
 
 
 def pyhmmer_version():
@@ -55,41 +74,38 @@ def hmmer_search(hmmfile, sequences, cpus=0, bit_cutoffs=None, evalue=10.0):
             for hit in top_hits:
                 if hit.included:
                     domains = []
-                    for h in hit.domains:
+                    for h in hit.domains.included:
+                        hmm_aln = h.alignment.hmm_to - h.alignment.hmm_from + 1
+                        env_len = h.env_to - h.env_from + 1
                         domains.append(
                             {
                                 "hmm_from": h.alignment.hmm_from,
                                 "hmm_to": h.alignment.hmm_to,
                                 "hmm_length": h.alignment.hmm_length,
-                                "hmm_aln": h.alignment.hmm_to - h.alignment.hmm_from,
+                                "hmm_aln": hmm_aln,
                                 "env_from": h.env_from,
                                 "env_to": h.env_to,
-                                "env_length": h.env_to - h.env_from,
+                                "env_length": env_len,
                                 "score": h.score,
                             }
                         )
-                    # sort by highest scoring domain hit
+                    if not domains:
+                        continue
                     s_domains = sorted(domains, key=lambda x: x["score"], reverse=True)
+                    hmm_len = s_domains[0]["hmm_length"]
                     results.append(
                         {
                             "id": hit.name,
                             "gene": hit.description,
                             "name": top_hits.query.name,
-                            "accession": (
-                                None
-                                if top_hits.query.accession is None
-                                else top_hits.query.accession
-                            ),
-                            "description": (
-                                None
-                                if top_hits.query.description is None
-                                else top_hits.query.description
-                            ),
+                            "accession": top_hits.query.accession,
+                            "description": top_hits.query.description,
                             "seq_length": hit.length,
-                            "hmm_length": s_domains[0]["hmm_length"],
+                            "hmm_length": hmm_len,
                             "hmm_aln_length": s_domains[0]["hmm_aln"],
-                            "hmm_coverage": s_domains[0]["hmm_aln"]
-                            / s_domains[0]["hmm_length"],
+                            "hmm_coverage": (
+                                s_domains[0]["hmm_aln"] / hmm_len if hmm_len > 0 else 0.0
+                            ),
                             "bitscore": hit.score,
                             "evalue": hit.evalue,
                             "domains": s_domains,
@@ -134,45 +150,38 @@ def hmmer_scan(hmmfile, sequences, cpus=0, bit_cutoffs=None, evalue=10.0):
             for hit in top_hits:
                 if hit.included:
                     domains = []
-                    for h in hit.domains:
+                    for h in hit.domains.included:
+                        hmm_aln = h.alignment.hmm_to - h.alignment.hmm_from + 1
+                        env_len = h.env_to - h.env_from + 1
                         domains.append(
                             {
                                 "hmm_from": h.alignment.hmm_from,
                                 "hmm_to": h.alignment.hmm_to,
                                 "hmm_length": h.alignment.hmm_length,
-                                "hmm_aln": h.alignment.hmm_to - h.alignment.hmm_from,
+                                "hmm_aln": hmm_aln,
                                 "env_from": h.env_from,
                                 "env_to": h.env_to,
-                                "env_length": h.env_to - h.env_from,
+                                "env_length": env_len,
                                 "score": h.score,
                             }
                         )
-                    # sort by highest scoring domain hit
+                    if not domains:
+                        continue
                     s_domains = sorted(domains, key=lambda x: x["score"], reverse=True)
+                    hmm_len = s_domains[0]["hmm_length"]
                     results.append(
                         {
                             "id": top_hits.query.name,
-                            "gene": (
-                                None
-                                if top_hits.query.description is None
-                                else top_hits.query.description
-                            ),
+                            "gene": top_hits.query.description,
                             "name": hit.name,
-                            "accession": (
-                                None
-                                if hit.accession is None
-                                else hit.accession
-                            ),
-                            "description": (
-                                None
-                                if hit.description is None
-                                else hit.description
-                            ),
+                            "accession": hit.accession,
+                            "description": hit.description,
                             "seq_length": len(top_hits.query.sequence),
-                            "hmm_length": s_domains[0]["hmm_length"],
+                            "hmm_length": hmm_len,
                             "hmm_aln_length": s_domains[0]["hmm_aln"],
-                            "hmm_coverage": s_domains[0]["hmm_aln"]
-                            / s_domains[0]["hmm_length"],
+                            "hmm_coverage": (
+                                s_domains[0]["hmm_aln"] / hmm_len if hmm_len > 0 else 0.0
+                            ),
                             "bitscore": hit.score,
                             "evalue": hit.evalue,
                             "domains": s_domains,
@@ -213,7 +222,10 @@ def pfam_search(sequences, cpus=0):
     Returns:
         list: A list of dictionaries containing information about the hits found using the Pfam search, or None if the database file is not found.
     """
-    pfam_hmms = os.path.join(env.get("FUNANNOTATE2_DB"), "Pfam-A.hmm.h3m")
+    db_dir = _get_db_dir()
+    if not db_dir:
+        return None
+    pfam_hmms = os.path.join(db_dir, "Pfam-A.hmm.h3m")
     results = None
     if checkfile(pfam_hmms):
         results = hmmer_search(pfam_hmms, sequences, cpus=cpus, bit_cutoffs="gathering")
@@ -235,14 +247,16 @@ def pfam2tsv(results, output, annots):
         dict: A dictionary containing annotations, where keys are gene IDs and values are lists of annotation details.
     """
     a = {}
-    # write the f2 tsv hmm output file as well as the "result"
     with open(output, "w") as outfile:
         json.dump(results, outfile, indent=2)
+    for result in natsorted(results, key=lambda x: x["id"]):
+        acc = result.get("accession") or result.get("name")
+        if acc:
+            a = add2dict(a, result["id"], "db_xref", f"PFAM:{acc}")
     with open(annots, "w") as annot:
-        for result in natsorted(results, key=lambda x: x["id"]):
-            # output the family
-            annot.write(f"{result['id']}\tdb_xref\tPFAM:{result['accession']}\n")
-            a = add2dict(a, result["id"], "db_xref", f"PFAM:{result['accession']}")
+        for gene_id, entry in natsorted(a.items()):
+            for val in entry.get("db_xref", []):
+                annot.write(f"{gene_id}\tdb_xref\t{val}\n")
     return a
 
 
@@ -250,7 +264,9 @@ def dbcan_search(sequences, cpus=0, evalue=1e-15):
     """
     Perform a search using dbCAN HMM profiles on the provided sequences.
 
-    This function utilizes the `hmmer_scan` function to search sequences against the dbCAN HMM database. It filters the results based on HMM coverage and organizes them by subfamily, selecting the best hit for each subfamily.
+    Uses `pyhmmer.hmmsearch` (faster than `hmmscan`), filters by HMM coverage >= 0.35,
+    groups by CAZy family (handling lowercase HMM names like cohesin/dockerin), and
+    keeps the best hit per family sorted by (evalue, -bitscore).
 
     Args:
         sequences (list): List of sequences to search.
@@ -260,28 +276,23 @@ def dbcan_search(sequences, cpus=0, evalue=1e-15):
     Returns:
         list: A list of dictionaries containing information about the best hits for each sequence, filtered by HMM coverage.
     """
-    dbcan_hmms = os.path.join(env.get("FUNANNOTATE2_DB"), "dbCAN.hmm.h3m")
+    db_dir = _get_db_dir()
+    if not db_dir:
+        return None
+    dbcan_hmms = os.path.join(db_dir, "dbCAN.hmm.h3m")
     results = None
     if checkfile(dbcan_hmms):
-        raw_results = hmmer_scan(dbcan_hmms, sequences, cpus=cpus, evalue=evalue)
+        raw_results = hmmer_search(dbcan_hmms, sequences, cpus=cpus, evalue=evalue)
         results = []
         filt = {}
-        # dbcan should be filtered by hmm length, greater than 0.35
         for res in raw_results:
             if res["hmm_coverage"] < 0.35:
                 continue
-            family = re.match(r"^[A-Z]+", res["name"]).group(0)
-            if res["id"] not in filt:
-                filt[res["id"]] = {family: [res]}
-            else:
-                if family not in filt[res["id"]]:
-                    filt[res["id"]][family] = [res]
-                else:
-                    filt[res["id"]][family].append(res)
-        # now get best subfamily hit for each
-        for k, v in filt.items():
-            for f, resL in v.items():
-                sl = sorted(resL, key=lambda x: x["evalue"])
+            family = res["name"].replace(".hmm", "").split("_")[0]
+            filt.setdefault(res["id"], {}).setdefault(family, []).append(res)
+        for v in filt.values():
+            for resL in v.values():
+                sl = sorted(resL, key=lambda x: (x["evalue"], -x.get("bitscore", 0.0)))
                 results.append(sl[0])
     return results
 
@@ -301,19 +312,15 @@ def dbcan2tsv(results, output, annots):
         dict: A dictionary containing annotations, where keys are gene IDs and values are lists of annotation details.
     """
     a = {}
-    # write the f2 tsv hmm output file as well as the "result"
     with open(output, "w") as outfile:
         json.dump(results, outfile, indent=2)
+    for result in natsorted(results, key=lambda x: x["id"]):
+        hit = result["name"].replace(".hmm", "").split("_")[0]
+        a = add2dict(a, result["id"], "note", f"CAZy:{hit}")
     with open(annots, "w") as annot:
-        for result in natsorted(results, key=lambda x: x["id"]):
-            # output the family
-            if "_" in result["name"]:
-                hit = result["name"].split("_")[0]
-            else:
-                hit = result["name"]
-            hit = hit.replace(".hmm", "")
-            annot.write(f"{result['id']}\tnote\tCAZy:{hit}\n")
-            a = add2dict(a, result["id"], "note", f"CAZy:{hit}")
+        for gene_id, entry in natsorted(a.items()):
+            for val in entry.get("note", []):
+                annot.write(f"{gene_id}\tnote\t{val}\n")
     return a
 
 
@@ -368,16 +375,25 @@ def diamond_blast(db, query, cpus=1, evalue=10.0, max_target_seqs=1, tmpdir=None
         "send",
         "evalue",
         "bitscore",
+        "--tmpdir",
+        tmpdir,
         "--out",
         tmpfile,
     ]
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    p.communicate()
-    with open(tmpfile) as infile:
-        results = json_repair.load(infile)
-    if os.path.isfile(tmpfile):
-        os.remove(tmpfile)
-    return results
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"diamond blastp failed (exit {proc.returncode}): {(proc.stderr or '').strip()}"
+            )
+        if not os.path.isfile(tmpfile) or os.path.getsize(tmpfile) == 0:
+            return []
+        with open(tmpfile) as infile:
+            results = json_repair.load(infile)
+        return results if isinstance(results, list) else []
+    finally:
+        if os.path.isfile(tmpfile):
+            os.remove(tmpfile)
 
 
 def merops_blast(query, evalue=1e-5, cpus=1, max_target_seqs=1, tmpdir=None):
@@ -396,7 +412,10 @@ def merops_blast(query, evalue=1e-5, cpus=1, max_target_seqs=1, tmpdir=None):
     Returns:
         list: A list of dictionaries containing information about the hits found, including coverage and family details.
     """
-    merops_db = os.path.join(env.get("FUNANNOTATE2_DB"), "merops.dmnd")
+    db_dir = _get_db_dir()
+    if not db_dir:
+        return None
+    merops_db = os.path.join(db_dir, "merops.dmnd")
     results = None
     if checkfile(merops_db):
         results = []
@@ -409,10 +428,17 @@ def merops_blast(query, evalue=1e-5, cpus=1, max_target_seqs=1, tmpdir=None):
             tmpdir=tmpdir,
         )
         for res in raw_results:
-            coverage = (res["length"] / res["qlen"]) * 100
+            qlen = res.get("qlen", 0)
+            if qlen:
+                if "qstart" in res and "qend" in res:
+                    coverage = ((abs(res["qend"] - res["qstart"]) + 1) / qlen) * 100.0
+                else:
+                    coverage = (res["length"] / qlen) * 100.0
+            else:
+                coverage = 0.0
             res["cov"] = coverage
-            mer_id, mer_family = res["stitle"].split()
-            res["family"] = mer_family
+            parts = res.get("stitle", "").split(None, 2)
+            res["family"] = parts[1] if len(parts) >= 2 else ""
             results.append(res)
     return results
 
@@ -434,17 +460,17 @@ def merops2tsv(results, output, annots):
     a = {}
     with open(output, "w") as outfile:
         json.dump(results, outfile, indent=2)
+    for result in results:
+        a = add2dict(
+            a,
+            result["qseqid"],
+            "note",
+            f"MEROPS:{result['sseqid']} {result['family']}",
+        )
     with open(annots, "w") as annot:
-        for result in results:
-            annot.write(
-                f"{result['qseqid']}\tnote\tMEROPS:{result['sseqid']} {result['family']}\n"
-            )
-            a = add2dict(
-                a,
-                result["qseqid"],
-                "note",
-                f"MEROPS:{result['sseqid']} {result['family']}",
-            )
+        for gene_id, entry in natsorted(a.items()):
+            for val in entry.get("note", []):
+                annot.write(f"{gene_id}\tnote\t{val}\n")
     return a
 
 
@@ -474,7 +500,10 @@ def swissprot_blast(
     Returns:
         list: A list of dictionaries containing information about the filtered hits, including coverage, percentage identity, and alignment details.
     """
-    uniprot_db = os.path.join(env.get("FUNANNOTATE2_DB"), "uniprot.dmnd")
+    db_dir = _get_db_dir()
+    if not db_dir:
+        return None
+    uniprot_db = os.path.join(db_dir, "uniprot.dmnd")
     results = None
     if checkfile(uniprot_db):
         results = []
@@ -488,7 +517,16 @@ def swissprot_blast(
         )
         for res in raw_results:
             if res["pident"] >= min_pident:
-                coverage = (res["length"] / res["qlen"]) * 100
+                qlen = res.get("qlen", 0)
+                if qlen:
+                    if "qstart" in res and "qend" in res:
+                        coverage = (
+                            (abs(res["qend"] - res["qstart"]) + 1) / qlen
+                        ) * 100.0
+                    else:
+                        coverage = (res["length"] / qlen) * 100.0
+                else:
+                    coverage = 0.0
                 if coverage >= min_cov:
                     r = parse_swissprot_headers(res["stitle"])
                     r["cov"] = round(coverage, 2)
@@ -496,7 +534,8 @@ def swissprot_blast(
                     r["evalue"] = res["evalue"]
                     r["aln_length"] = res["length"]
                     r["query"] = res["qseqid"]
-                    r["gene"] = res["qtitle"].split()[-1]
+                    qtitle_parts = res.get("qtitle", "").split()
+                    r["gene"] = qtitle_parts[0] if qtitle_parts else res["qseqid"]
                     r["qstart"] = res["qstart"]
                     r["qend"] = res["qend"]
                     r["sstart"] = res["sstart"]
@@ -511,36 +550,42 @@ def parse_swissprot_headers(header):
     """
     Parse the header of a SwissProt entry to extract relevant information.
 
-    This function processes a SwissProt header string to extract and organize details such as the description, accession number, species name, and additional data fields. It handles specific formatting and filtering of unwanted words in the description.
+    Strictly splits on known UniProt tags (OS/OX/GN/PE/SV=) so arbitrary `XX=`
+    substrings inside descriptions or organism names do not truncate fields.
 
     Args:
         header (str): The header string of the SwissProt entry.
 
     Returns:
-        dict: A dictionary containing the parsed information, including:
-            - description (str): The cleaned description of the entry.
-            - accession (str): The accession number of the entry.
-            - sp_name (str): The species name from the entry.
-            - Additional fields extracted from the header, such as gene name (GN) and others.
+        dict: Parsed dictionary with description, accession, sp_name, and optional tags.
     """
-    # first space is the id
-    sseqid, rest = header.split(" ", 1)
-    _, accession, sp_name = sseqid.split("|")
-    desc = re.split(r"\ [A-Z]{2}\=", rest)[0]
-    # fix description
-    bad_desc_words = ["(Fragment)", "homolog,", "AltName:"]
-    tmp_desc = [x for x in desc.split() if x not in bad_desc_words]
-    description = " ".join(tmp_desc)
-    keyed_data = rest.split(desc)[-1]
-    split_data = [x.strip() for x in re.split(r"[A-Z]{2}[=]{1}", keyed_data)[1:]]
+    if " " in header:
+        sseqid, rest = header.split(" ", 1)
+    else:
+        sseqid, rest = header, ""
+    id_parts = sseqid.split("|")
+    if len(id_parts) >= 3:
+        accession, sp_name = id_parts[1], id_parts[2]
+    elif len(id_parts) == 2:
+        accession, sp_name = id_parts[0], id_parts[1]
+    else:
+        accession, sp_name = sseqid, sseqid
+
+    matches = list(_UNIPROT_TAG_RE.finditer(rest))
+    raw_desc = rest[: matches[0].start()] if matches else rest
+    bad_desc_words = {"(Fragment)", "homolog", "homolog,", "AltName:"}
+    description = " ".join(w for w in raw_desc.split() if w not in bad_desc_words)
+
     d = {"description": description, "accession": accession, "sp_name": sp_name}
-    for i, n in enumerate(re.findall(r"[A-Z]{2}[=]{1}", keyed_data)):
-        if n == "GN=":
-            raw = split_data[i]
-            raw = raw.split(" ")[0].upper().replace("-", "")
-            d[n.strip("=")] = raw
+    for idx, match in enumerate(matches):
+        key = match.group(1)
+        val_start = match.end()
+        val_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(rest)
+        val = rest[val_start:val_end].strip()
+        if key == "GN":
+            d[key] = val.split(" ")[0].replace("-", "")
         else:
-            d[n.rstrip("=")] = split_data[i]
+            d[key] = val
     return d
 
 
@@ -560,53 +605,32 @@ def swissprot2tsv(results, output, annots):
     Returns:
     - dict: A dictionary containing the processed results with annotations.
     """
-    # return a dictionary of results
     a = {}
     with open(output, "w") as outfile:
         json.dump(results, outfile, indent=2)
-    with open(annots, "w") as annot:
-        for result in results:
-            annot.write(
-                f"{result['query']}\tdb_xref\tUniProtKB/Swiss-Prot:{result['accession']}\n"
-            )
-            # add db_xref
+    for result in results:
+        a = add2dict(
+            a,
+            result["query"],
+            "db_xref",
+            f"UniProtKB/Swiss-Prot:{result['accession']}",
+        )
+        product = swissprot_clean_product(result["description"])
+        if "GN" in result and swissprot_valid_gene(result["GN"]):
+            a = add2dict(a, result["query"], "name", result["GN"])
+            a = add2dict(a, result["query"], "product", product)
+        else:
             a = add2dict(
                 a,
                 result["query"],
-                "db_xref",
-                f"UniProtKB/Swiss-Prot:{result['accession']}",
+                "note",
+                f"{result['pident']}% identical to {result['sp_name']} {product}",
             )
-            # try to fix description
-            product = swissprot_clean_product(result["description"])
-            # see if gene name is valid
-            if "GN" in result:
-                if swissprot_valid_gene(result["GN"]):
-                    a = add2dict(a, result["query"], "name", result["GN"])
-                    annot.write(f"{result['query']}\tname\t{result['GN']}\n")
-                    a = add2dict(a, result["query"], "product", product)
-                    annot.write(f"{result['query']}\tproduct\t{product}\n")
-                else:
-                    # add as a note
-                    a = add2dict(
-                        a,
-                        result["query"],
-                        "note",
-                        f"{result['pident']}% identical to {result['sp_name']} {product}",
-                    )
-                    annot.write(
-                        f"{result['query']}\tnote\t{result['pident']}% identical to {result['sp_name']} {product}\n"
-                    )
-            else:
-                # add as a note
-                a = add2dict(
-                    a,
-                    result["query"],
-                    "note",
-                    f"{result['pident']}% identical to {result['sp_name']} {product}",
-                )
-                annot.write(
-                    f"{result['query']}\tnote\t{result['pident']}% identical to {result['sp_name']} {product}\n"
-                )
+    with open(annots, "w") as annot:
+        for gene_id, entry in natsorted(a.items()):
+            for key, vals in entry.items():
+                for val in vals:
+                    annot.write(f"{gene_id}\t{key}\t{val}\n")
     return a
 
 
@@ -649,7 +673,7 @@ def parse_annotations(tsv):
             for line_num, line in enumerate(infile, 1):
                 parse_errors["total_lines"] += 1
                 original_line = line
-                line = line.rstrip()
+                line = line.rstrip("\r\n")
 
                 # Skip empty lines
                 if not line:
@@ -691,16 +715,7 @@ def parse_annotations(tsv):
 
                 # Normalize common annotation key variants (#96)
                 db_clean = db.strip()
-                db_key_map = {
-                    "ec_number": "EC_number",
-                    "EC_number": "EC_number",
-                    "go_term": "go_terms",
-                    "go_terms": "go_terms",
-                    "dbxref": "db_xref",
-                    "Dbxref": "db_xref",
-                    "DBxref": "db_xref",
-                }
-                db_clean = db_key_map.get(db_clean, db_clean)
+                db_clean = _DB_KEY_MAP.get(db_clean.lower(), db_clean)
 
                 # Successfully parsed line
                 a = add2dict(a, gene.strip(), db_clean, value.strip())
@@ -749,18 +764,13 @@ def add2dict(adict, gene, key, value):
 
 
 def swissprot_valid_gene(name):
-    if not name:
+    if not name or not isinstance(name, str):
         return False
-    if (
-        len(name) > 2
-        and not name.startswith("orf")
-        and not name[0].isdigit()
+    return bool(
+        _VALID_GENE_NAME_RE.fullmatch(name)
+        and not name.lower().startswith("orf")
         and not morethanXnumbers(name, 3)
-        and "." not in name
-    ):
-        return True
-    else:
-        return False
+    )
 
 
 def swissprot_clean_product(description):
@@ -777,32 +787,10 @@ def swissprot_clean_product(description):
     Returns:
     - str: The cleaned product description with specified words removed.
     """
-    # need to do some filtering here of certain words
-    bad_words = ["(Fragment)", "homolog", "homolog,", "AltName:"]
-    # turn string into array, splitting on spaces
+    bad_words = {"(Fragment)", "homolog", "homolog,", "AltName:"}
     descript = description.split(" ")
     final_desc = [x for x in descript if x not in bad_words]
-    final_desc = " ".join(final_desc)
-    return final_desc
-
-
-def number_present(s):
-    return any(i.isdigit() for i in s)
-
-
-def morethanXnumbers(s, num):
-    count = 0
-    for i in s:
-        if number_present(i):
-            count += 1
-    if count >= num:
-        return True
-    else:
-        return False
-
-
-def capfirst(x):
-    return x[0].upper() + x[1:]
+    return " ".join(final_desc)
 
 
 def busco_search(query, buscodb, cpus=1, logger=False):

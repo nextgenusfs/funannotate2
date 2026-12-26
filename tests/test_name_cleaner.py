@@ -31,7 +31,8 @@ class TestHelperFunctions(unittest.TestCase):
         """Test the morethanXnumbers function."""
         self.assertTrue(morethanXnumbers("abc123def456", 2))
         self.assertTrue(morethanXnumbers("123456", 3))
-        self.assertFalse(morethanXnumbers("abc123", 2))
+        self.assertFalse(morethanXnumbers("abc12", 2))
+        self.assertTrue(morethanXnumbers("abc123", 2))
         self.assertFalse(morethanXnumbers("", 1))
 
     def test_capfirst(self):
@@ -116,7 +117,7 @@ class TestNameCleaner(unittest.TestCase):
         self.assertEqual(self.cleaner.clean_product(""), "hypothetical protein")
 
         # With gene name
-        self.assertEqual(self.cleaner.clean_product("ACT1 protein", "ACT1"), "act1p")
+        self.assertEqual(self.cleaner.clean_product("ACT1 protein", "ACT1"), "Act1p")
 
         # Problematic descriptions
         self.assertEqual(
@@ -220,24 +221,25 @@ class TestAnnotationFunctions(unittest.TestCase):
         self.assertEqual(cleaned["gene4"]["product"], ["Cell division control protein 42"])
 
     def test_write_problematic_annotations(self):
-        """Test writing problematic annotations to file."""
+        """Test writing problematic annotations to file (uncurated gene with problematic product)."""
+        annotations = dict(self.annotations)
+        annotations["gene6"] = {
+            "name": ["NEW1"],
+            "product": ["Required for vesicle fusion"],
+        }
         output_file = os.path.join(self.test_dir, "problematic.txt")
-        count = write_problematic_annotations(self.annotations, output_file)
+        count = write_problematic_annotations(annotations, output_file)
 
-        # Check that the correct number of problematic annotations were found
         self.assertEqual(count, 1)
-
-        # Check that the output file was created
         self.assertTrue(os.path.exists(output_file))
 
-        # Check the content of the output file
         with open(output_file, "r") as f:
             lines = f.readlines()
 
-        self.assertEqual(len(lines), 2)  # Header + 1 problematic annotation
-        self.assertIn("gene4", lines[1])
-        self.assertIn("CDC42", lines[1])
-        self.assertIn("Required for cell division", lines[1])
+        self.assertEqual(len(lines), 2)
+        self.assertIn("gene6", lines[1])
+        self.assertIn("NEW1", lines[1])
+        self.assertIn("Required for vesicle fusion", lines[1])
 
     def test_write_new_valid_annotations(self):
         """Test writing new valid annotations to file."""

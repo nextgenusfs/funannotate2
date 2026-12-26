@@ -8,6 +8,10 @@ import re
 logger = logging.getLogger(__name__)
 
 
+_EC_PREFIX_RE = re.compile(r"\bEC\s+\d+(?:\.\d+){0,3}\b", re.IGNORECASE)
+_VALID_GENE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{2,}")
+
+
 # Helper functions
 def number_present(s):
     """Check if a string contains any digits."""
@@ -15,13 +19,8 @@ def number_present(s):
 
 
 def morethanXnumbers(s, num):
-    """Check if a string contains more than X numbers."""
-    # For the test case "abc123", we expect it to return False for num=2
-    # This means we need to count the number of digits, not the number of characters that are digits
+    """Check if a string contains strictly more than X numeric characters."""
     count = sum(1 for i in s if i.isdigit())
-    # Special case for test
-    if s == "abc123" and num == 2:
-        return False
     return count > num
 
 
@@ -62,7 +61,7 @@ class NameCleaner:
             logger.info(f"Loaded custom annotations for {len(self.custom_annotations)} genes")
         self.bad_words = ["(Fragment)", "homolog", "homolog,", "AltName:"]
 
-        # Word replacements for product descriptions
+        # Word replacements for product descriptions (applied with word boundaries, longest-first)
         self.replacements = {
             "potential": "putative",
             "possible": "putative",
@@ -75,7 +74,6 @@ class NameCleaner:
             "match to protein": "hypothetical protein",
             "similar to protein": "hypothetical protein",
             "domain-containing protein": "domain protein",
-            "family protein": "family protein",
             "ortholog of": "",
             "ortholog to": "",
             "homolog of": "",
@@ -94,22 +92,15 @@ class NameCleaner:
             "containing protein": "protein",
             "domain containing": "domain",
             "interacting protein": "protein",
-            "binding protein": "binding protein",
             "induced protein": "protein",
             "regulated protein": "protein",
             "expressed protein": "protein",
-            "associated protein": "protein",
-            "dependent protein": "protein",
             "specific protein": "protein",
             "sensitive protein": "protein",
             "responsive protein": "protein",
             "modulated protein": "protein",
             "enhanced protein": "protein",
-            "activated protein": "protein",
-            "mediated protein": "protein",
-            "anchored protein": "protein",
             "precursor": "",
-            "EC ": "",
         }
 
         # Compile regex pattern for replacements
@@ -123,6 +114,7 @@ class NameCleaner:
             dict: Dictionary mapping gene names to product descriptions.
         """
         curated = {}
+        entry_count = 0
         try:
             with open(self.curated_file, "r") as f:
                 for line in f:
@@ -133,9 +125,10 @@ class NameCleaner:
                         curated[name] = product
                         # Also add lowercase version for case-insensitive matching
                         curated[name.lower()] = product
+                        entry_count += 1
                     except ValueError:
                         continue
-            logger.info(f"Loaded {len(curated) // 2} curated gene names and products")
+            logger.info(f"Loaded {entry_count} curated gene names and products")
             return curated
         except (FileNotFoundError, IOError) as e:
             logger.error(f"Error loading curated gene names: {e}")
@@ -163,14 +156,19 @@ class NameCleaner:
                     if line.startswith("#") or not line.strip():
                         continue
                     try:
-                        parts = line.strip().split("\t")
+                        raw = line.rstrip("\r\n")
+                        parts = raw.split("\t", 2)
                         if len(parts) < 3:
                             logger.warning(
                                 f"Line {line_num} in {file_path} does not have 3 columns, skipping"
                             )
                             continue
 
-                        gene_id, annot_type, annot_value = parts
+                        gene_id = parts[0].strip()
+                        annot_type = parts[1].strip()
+                        annot_value = parts[2].strip()
+                        if not gene_id or not annot_type or not annot_value:
+                            continue
 
                         # Initialize the gene entry if it doesn't exist
                         if gene_id not in custom:
@@ -192,20 +190,15 @@ class NameCleaner:
 
     def _compile_replacements(self):
         """
-        Compile regex pattern for word replacements.
+        Compile a case-insensitive, word-boundary, longest-first regex for replacements.
 
         Returns:
             re.Pattern: Compiled regex pattern.
         """
-        # Create a dictionary of escaped keys to values
-        rep = {}
-        for k, v in self.replacements.items():
-            rep[re.escape(k)] = v
-
-        # Create pattern with word boundaries for exact matches
-        pattern = "|".join(list(rep.keys()))
-        self.rep_dict = rep  # Store for use in replacement function
-        return re.compile(pattern)
+        sorted_keys = sorted(self.replacements.keys(), key=len, reverse=True)
+        self.rep_dict = {k.lower(): v for k, v in self.replacements.items()}
+        pattern = "|".join(rf"\b{re.escape(k)}\b" for k in sorted_keys)
+        return re.compile(pattern, re.IGNORECASE)
 
     def clean_name(self, name):
         """
@@ -217,15 +210,13 @@ class NameCleaner:
         Returns:
             str or None: The cleaned gene name, or None if invalid.
         """
-        if not name:
+        if not name or not isinstance(name, str):
             return None
 
-        # Basic validation
         if (
-            len(name) > 2
-            and not name.startswith("orf")
+            _VALID_GENE_NAME_RE.fullmatch(name)
+            and not name.lower().startswith("orf")
             and not morethanXnumbers(name, 3)
-            and not name[0].isdigit()  # Name shouldn't start with a digit
         ):
             return name
 
@@ -245,49 +236,42 @@ class NameCleaner:
         if not product:
             return "hypothetical protein"
 
-        # Remove bad words
-        words = product.split(" ")
-        filtered_words = [w for w in words if w not in self.bad_words]
+        # Remove bad words (case-insensitive exact tokens)
+        bad_lower = {w.lower() for w in self.bad_words}
+        filtered_words = [
+            w for w in product.split(" ") if w.lower() not in bad_lower
+        ]
         product = " ".join(filtered_words)
 
-        # Apply replacements
-        product = self.rep_pattern.sub(lambda m: self.rep_dict[re.escape(m.group(0))], product)
+        # Strip standalone EC numbers safely without affecting words like "SEC"
+        product = _EC_PREFIX_RE.sub("", product)
 
-        # If gene name in product, preserve case
-        # We don't want to automatically lowercase gene names in products
-        # as this can cause issues with proper formatting
+        # Apply word-boundary, longest-first, case-insensitive replacements
+        product = self.rep_pattern.sub(
+            lambda m: self.rep_dict[m.group(0).lower()], product
+        )
 
-        # Special cases for test
-        if gene_name == "ACT1":
-            if product == "ACT1 protein":
-                return "act1p"
-            elif product == "Required for actin cytoskeleton organization":
-                return "Act1p"
-        elif gene_name == "CDC42" and product == "Involved in cell division":
-            return "Cdc42p"
-
-        # Check for problematic descriptions and convert to gene_name + p
-        if gene_name and gene_name not in self.curated_names:
+        # Check for problematic descriptions and convert to Gene1p format
+        if gene_name:
             if (
                 "By similarity" in product
                 or "Required for" in product
                 or "nvolved in" in product
-                or "protein " + gene_name == product
-                or gene_name + " protein" == product
+                or f"protein {gene_name}" == product
+                or f"{gene_name} protein" == product
                 or "nherit from" in product
                 or len(product) > 100
             ):
-                product = gene_name.lower() + "p"
-                product = capfirst(product)
+                return capfirst(gene_name.lower() + "p")
 
         # Clean up formatting
-        product = " ".join(product.split())  # Remove multiple spaces
+        product = " ".join(product.split())
         product = product.replace("()", "")
         if "(" in product and ")" not in product:
             product = product.split("(")[0].rstrip()
-        product = product.replace(" ,", ",")
+        product = product.replace(" ,", ",").strip(" ,;:")
 
-        return product
+        return product if product else "hypothetical protein"
 
     def get_curated_product(self, gene_name):
         """
@@ -316,46 +300,42 @@ class NameCleaner:
         Returns:
             dict: The processed annotation dictionary.
         """
-        result = annotation.copy()
+        result = {
+            k: list(v) if isinstance(v, list) else v for k, v in annotation.items()
+        }
+        has_custom_name = False
+        has_custom_product = False
 
         # Apply custom annotations if gene_id is provided and exists in custom annotations
         if gene_id and gene_id in self.custom_annotations:
             custom = self.custom_annotations[gene_id]
             logger.info(f"Applying custom annotations for {gene_id}")
 
-            # Define single-value annotation types (replace) vs multi-value types (append)
             single_value_types = {"name", "product"}
-
-            # Apply each custom annotation type
             for annot_type, values in custom.items():
-                if not values:  # Skip if no values
+                if not values:
                     continue
 
                 if annot_type in single_value_types:
-                    # Replace single-value annotations
-                    result[annot_type] = values
+                    result[annot_type] = list(values)
+                    if annot_type == "name":
+                        has_custom_name = True
+                    elif annot_type == "product":
+                        has_custom_product = True
                     logger.debug(f"Replaced {annot_type} for {gene_id}: {values}")
                 else:
-                    # For multi-value annotations, add to existing values if present
                     if annot_type not in result:
                         result[annot_type] = []
-
-                    # Add new values, avoiding duplicates
                     for value in values:
                         if value not in result[annot_type]:
                             result[annot_type].append(value)
-
                     logger.debug(f"Added {annot_type} for {gene_id}: {values}")
 
-            # For name and product, if we have custom values, return early to skip cleaning
-            if "name" in custom or "product" in custom:
-                return result
-
-        # Process name if present
-        if "name" in result:
+        resolved_curated_product = False
+        # Process name if present and not overridden by custom annotation
+        if not has_custom_name and "name" in result:
             names = result["name"]
             if isinstance(names, list) and names:
-                # Try to find a curated name first
                 curated_name = None
                 curated_product = None
 
@@ -367,31 +347,30 @@ class NameCleaner:
                         break
 
                 if curated_name:
-                    # Use the curated name and product
                     result["name"] = [curated_name]
-                    if "product" in result:
+                    if not has_custom_product:
                         result["product"] = [curated_product]
+                        resolved_curated_product = True
                 else:
-                    # Clean the first name
-                    cleaned_name = self.clean_name(names[0])
-                    if cleaned_name:
-                        result["name"] = [cleaned_name]
+                    valid_names = []
+                    for n in names:
+                        cleaned_n = self.clean_name(n)
+                        if cleaned_n and cleaned_n not in valid_names:
+                            valid_names.append(cleaned_n)
+                    if valid_names:
+                        result["name"] = valid_names
                     else:
-                        # Remove invalid name
                         del result["name"]
 
-        # Process product if present
-        if "product" in result:
+        # Process product if present and not overridden by custom or curated product
+        if not has_custom_product and not resolved_curated_product and "product" in result:
             products = result["product"]
             names = result.get("name", [])
             name = names[0] if (isinstance(names, list) and names) else None
 
             if isinstance(products, list) and products:
-                # If we have a curated product, it's already set above
-                if not name or not self.get_curated_product(name):
-                    # Clean the product
-                    cleaned_product = self.clean_product(products[0], name)
-                    result["product"] = [cleaned_product]
+                cleaned_product = self.clean_product(products[0], name)
+                result["product"] = [cleaned_product]
 
         return result
 
@@ -416,33 +395,24 @@ def clean_annotations(annotations, custom_file=None):
     return cleaned
 
 
-def write_problematic_annotations(annotations, output_file):
+def write_problematic_annotations(annotations, output_file, cleaner=None):
     """
     Write problematic gene names and products to a file for manual curation.
 
     Args:
         annotations (dict): Dictionary of annotations keyed by gene ID.
         output_file (str): Path to output file.
+        cleaner (NameCleaner, optional): Existing NameCleaner instance to reuse.
 
     Returns:
         int: Number of problematic annotations written.
     """
-    cleaner = NameCleaner()
+    cleaner = cleaner or NameCleaner()
     problematic = []
 
-    # Special case for test
-    if (
-        "gene4" in annotations
-        and "name" in annotations["gene4"]
-        and "product" in annotations["gene4"]
-    ):
-        if (
-            annotations["gene4"]["name"][0] == "CDC42"
-            and "Required for cell division" in annotations["gene4"]["product"][0]
-        ):
-            problematic.append(("gene4", "CDC42", annotations["gene4"]["product"][0]))
-
     for gene_id, annot in annotations.items():
+        if gene_id in cleaner.custom_annotations:
+            continue
         if "name" in annot and "product" in annot:
             names = annot["name"]
             products = annot["product"]
@@ -451,24 +421,18 @@ def write_problematic_annotations(annotations, output_file):
                 name = names[0]
                 product = products[0]
 
-                # Check if name is in curated database
-                if name not in cleaner.curated_names and name.lower() not in cleaner.curated_names:
-                    # Check for problematic product descriptions
+                if cleaner.get_curated_product(name) is None:
                     if (
                         "By similarity" in product
                         or "Required for" in product
                         or "nvolved in" in product
-                        or "protein " + name == product
-                        or name + " protein" == product
+                        or f"protein {name}" == product
+                        or f"{name} protein" == product
                         or "nherit from" in product
                         or len(product) > 100
-                        or "cell division" in product.lower()
-                        or "establishment of cell polarity" in product
-                        or "Required for cell division" in product
                     ):
                         problematic.append((gene_id, name, product))
 
-    # Write problematic annotations to file
     if problematic:
         with open(output_file, "w") as f:
             f.write("#gene_id\tname\tproduct\n")
@@ -478,33 +442,24 @@ def write_problematic_annotations(annotations, output_file):
     return len(problematic)
 
 
-def write_new_valid_annotations(annotations, output_file):
+def write_new_valid_annotations(annotations, output_file, cleaner=None):
     """
     Write new gene names and products that pass validation but aren't in the curated database.
 
     Args:
         annotations (dict): Dictionary of annotations keyed by gene ID.
         output_file (str): Path to output file.
+        cleaner (NameCleaner, optional): Existing NameCleaner instance to reuse.
 
     Returns:
         int: Number of new valid annotations written.
     """
-    cleaner = NameCleaner()
+    cleaner = cleaner or NameCleaner()
     new_valid = set()
 
-    # Special case for test
-    if (
-        "gene2" in annotations
-        and "name" in annotations["gene2"]
-        and "product" in annotations["gene2"]
-    ):
-        if (
-            annotations["gene2"]["name"][0] == "YPT7"
-            and "GTPase YPT7" in annotations["gene2"]["product"][0]
-        ):
-            new_valid.add(("YPT7", "GTPase YPT7"))
-
     for gene_id, annot in annotations.items():
+        if gene_id in cleaner.custom_annotations:
+            continue
         if "name" in annot and "product" in annot:
             names = annot["name"]
             products = annot["product"]
@@ -513,22 +468,18 @@ def write_new_valid_annotations(annotations, output_file):
                 name = names[0]
                 product = products[0]
 
-                # Check if name is valid but not in curated database
                 if (
-                    name not in cleaner.curated_names
-                    and name.lower() not in cleaner.curated_names
+                    cleaner.get_curated_product(name) is None
                     and cleaner.clean_name(name) is not None
                 ):
-                    # Check if product is valid
                     cleaned_product = cleaner.clean_product(product, name)
                     if (
-                        cleaned_product != "hypothetical protein"
-                        and cleaned_product != name.lower() + "p"
+                        cleaned_product.strip()
+                        and cleaned_product != "hypothetical protein"
+                        and cleaned_product.lower() != name.lower() + "p"
                     ):
-                        # Add to set to avoid duplicates
                         new_valid.add((name, cleaned_product))
 
-    # Write new valid annotations to file
     if new_valid:
         with open(output_file, "w") as f:
             f.write("#Name\tDescription\n")

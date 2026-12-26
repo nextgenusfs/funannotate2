@@ -52,24 +52,25 @@ class TestAnnotateIntegration(unittest.TestCase):
         shutil.rmtree(self.test_dir)
 
     def test_write_problematic_annotations(self):
-        """Test writing problematic annotations to file."""
+        """Test writing problematic annotations to file (uncurated gene with problematic product)."""
+        merged = dict(self.merged)
+        merged["gene6"] = {
+            "name": ["NEW1"],
+            "product": ["Required for vesicle fusion"],
+        }
         output_file = os.path.join(self.test_dir, "problematic.txt")
-        count = write_problematic_annotations(self.merged, output_file)
+        count = write_problematic_annotations(merged, output_file)
 
-        # Check that the correct number of problematic annotations were found
         self.assertEqual(count, 1)
-
-        # Check that the output file was created
         self.assertTrue(os.path.exists(output_file))
 
-        # Check the content of the output file
         with open(output_file, "r") as f:
             lines = f.readlines()
 
-        self.assertEqual(len(lines), 2)  # Header + 1 problematic annotation
-        self.assertIn("gene4", lines[1])
-        self.assertIn("CDC42", lines[1])
-        self.assertIn("Required for cell division", lines[1])
+        self.assertEqual(len(lines), 2)
+        self.assertIn("gene6", lines[1])
+        self.assertIn("NEW1", lines[1])
+        self.assertIn("Required for vesicle fusion", lines[1])
 
     def test_write_new_valid_annotations(self):
         """Test writing new valid annotations to file."""

@@ -596,6 +596,28 @@ def annotate_subparser(subparsers):
         help="BUSCO lineage to use, over-rides default auto selection",
         metavar="",
     )
+    optional_args.add_argument(
+        "--seq-center",
+        dest="seq_center",
+        default="FUN2",
+        help="Sequencing center name for NCBI TBL output",
+        metavar="",
+    )
+    optional_args.add_argument(
+        "--seq-ref",
+        dest="seq_ref",
+        default="1",
+        help="Sequencing reference ID for NCBI TBL output",
+        metavar="",
+    )
+    optional_args.add_argument(
+        "--translation-table",
+        dest="translation_table",
+        default=1,
+        type=int,
+        help="NCBI translation table code",
+        metavar="",
+    )
     other_args = group.add_argument_group("Other arguments")
     other_args.add_argument(
         "-h",

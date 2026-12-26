@@ -110,13 +110,13 @@ class TestSearchComprehensive:
 
     @patch("funannotate2.search.env")
     @patch("funannotate2.search.checkfile")
-    @patch("funannotate2.search.hmmer_scan")
-    def test_dbcan_search(self, mock_hmmer_scan, mock_checkfile, mock_env):
+    @patch("funannotate2.search.hmmer_search")
+    def test_dbcan_search(self, mock_hmmer_search, mock_checkfile, mock_env):
         """Test the dbcan_search function."""
         # Set up mocks
         mock_env.get.return_value = "/path/to/db"
         mock_checkfile.return_value = True
-        mock_hmmer_scan.return_value = [
+        mock_hmmer_search.return_value = [
             {
                 "id": "seq1",
                 "name": "GT2",
@@ -140,8 +140,8 @@ class TestSearchComprehensive:
         assert len(result) > 0
         assert result[0]["id"] == "seq1"
         assert result[0]["name"] == "GT2"
-        assert mock_hmmer_scan.call_count == 1
-        mock_hmmer_scan.assert_called_once_with(
+        assert mock_hmmer_search.call_count == 1
+        mock_hmmer_search.assert_called_once_with(
             os.path.join("/path/to/db", "dbCAN.hmm.h3m"),
             sequences,
             cpus=1,
@@ -435,22 +435,23 @@ class TestDiamondTmpdirPlumbing:
     @patch("funannotate2.search.json_repair.load", return_value=[])
     @patch("funannotate2.search.open", new_callable=mock_open, create=True)
     @patch("funannotate2.search.os.remove")
+    @patch("funannotate2.search.os.path.getsize", return_value=2)
     @patch("funannotate2.search.os.path.isfile", return_value=True)
-    @patch("funannotate2.search.subprocess.Popen")
+    @patch("funannotate2.search.subprocess.run")
     def test_diamond_blast_uses_provided_tmpdir(
-        self, mock_popen, _mock_isfile, _mock_remove, _mock_open, _mock_load, tmp_path
+        self, mock_run, _mock_isfile, _mock_getsize, _mock_remove, _mock_open, _mock_load, tmp_path
     ):
-        """diamond_blast writes its intermediate file into the supplied tmpdir."""
-        proc = MagicMock()
-        proc.communicate.return_value = (b"", b"")
-        mock_popen.return_value = proc
+        """diamond_blast writes its intermediate file and --tmpdir into the supplied tmpdir."""
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
         search.diamond_blast(
             "db.dmnd", "query.fa", cpus=2, evalue=1e-5, tmpdir=str(tmp_path)
         )
 
-        cmd = mock_popen.call_args[0][0]
+        cmd = mock_run.call_args[0][0]
         assert "--out" in cmd
+        assert "--tmpdir" in cmd
+        assert cmd[cmd.index("--tmpdir") + 1] == str(tmp_path)
         out_path = cmd[cmd.index("--out") + 1]
         assert out_path.startswith(str(tmp_path) + os.sep)
         assert os.path.basename(out_path).startswith("diamond_")
@@ -458,21 +459,20 @@ class TestDiamondTmpdirPlumbing:
     @patch("funannotate2.search.json_repair.load", return_value=[])
     @patch("funannotate2.search.open", new_callable=mock_open, create=True)
     @patch("funannotate2.search.os.remove")
+    @patch("funannotate2.search.os.path.getsize", return_value=2)
     @patch("funannotate2.search.os.path.isfile", return_value=True)
-    @patch("funannotate2.search.subprocess.Popen")
+    @patch("funannotate2.search.subprocess.run")
     def test_diamond_blast_defaults_to_system_tmp(
-        self, mock_popen, _mock_isfile, _mock_remove, _mock_open, _mock_load
+        self, mock_run, _mock_isfile, _mock_getsize, _mock_remove, _mock_open, _mock_load
     ):
         """diamond_blast falls back to tempfile.gettempdir() when tmpdir is None."""
         import tempfile as _tempfile
 
-        proc = MagicMock()
-        proc.communicate.return_value = (b"", b"")
-        mock_popen.return_value = proc
+        mock_run.return_value = MagicMock(returncode=0, stdout="", stderr="")
 
         search.diamond_blast("db.dmnd", "query.fa")
 
-        cmd = mock_popen.call_args[0][0]
+        cmd = mock_run.call_args[0][0]
         out_path = cmd[cmd.index("--out") + 1]
         assert out_path.startswith(_tempfile.gettempdir() + os.sep)
 
