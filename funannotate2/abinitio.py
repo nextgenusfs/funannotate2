@@ -6,9 +6,9 @@ import subprocess
 import sys
 import tempfile
 import time
-import types
 import uuid
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pyfastx
@@ -124,6 +124,8 @@ def run_trnascan(genome, predictions, cpus=1, folder="/tmp", log=sys.stderr.writ
                 data = infile.readlines()
             tdata = [[x.strip() for x in d.rstrip().split("\t")] for d in data[3:]]
             for i, pred in enumerate(tdata):
+                if len(pred) < 9:
+                    continue
                 feature = "gene"
                 (
                     contig,
@@ -136,9 +138,8 @@ def run_trnascan(genome, predictions, cpus=1, folder="/tmp", log=sys.stderr.writ
                     intron_end,
                     score,
                 ) = pred[:9]
-                if len(pred) == 10:
-                    if pred[-1] == "pseudo":
-                        feature = "pseudogene"
+                if len(pred) >= 10 and "pseudo" in pred[9].lower():
+                    feature = "pseudogene"
                 start = int(start)
                 end = int(end)
                 intron_start = int(intron_start)
@@ -155,7 +156,7 @@ def run_trnascan(genome, predictions, cpus=1, folder="/tmp", log=sys.stderr.writ
                     outfile.write(
                         f"{contig}\ttRNAScan-SE\ttRNA\t{start}\t{end}\t{score}\t{strand}\t.\tID={trna_name};Parent={gene_name};product={product};note={note};\n"
                     )
-                    if intron_start > 0 and intron_end > 0:
+                    if intron_start > 0 and intron_end > 0 and start <= intron_start - 1 and intron_end + 1 <= end:
                         outfile.write(
                             f"{contig}\ttRNAScan-SE\texon\t{start}\t{intron_start - 1}\t.\t{strand}\t.\tID={trna_name}.exon1;Parent={trna_name};\n"
                         )
@@ -174,23 +175,22 @@ def run_trnascan(genome, predictions, cpus=1, folder="/tmp", log=sys.stderr.writ
                     outfile.write(
                         f"{contig}\ttRNAScan-SE\ttRNA\t{end}\t{start}\t{score}\t{strand}\t.\tID={trna_name};Parent={gene_name};product={product};note={note};\n"
                     )
-                    if intron_start > 0 and intron_end > 0:
+                    if intron_start > 0 and intron_end > 0 and end <= intron_end - 1 and intron_start + 1 <= start:
                         outfile.write(
-                            f"{contig}\ttRNAScan-SE\texon\t{end}\t{intron_end + 1}\t.\t{strand}\t.\tID={trna_name}.exon1;Parent={trna_name};\n"
+                            f"{contig}\ttRNAScan-SE\texon\t{end}\t{intron_end - 1}\t.\t{strand}\t.\tID={trna_name}.exon1;Parent={trna_name};\n"
                         )
                         outfile.write(
-                            f"{contig}\ttRNAScan-SE\texon\t{intron_start - 1}\t{start}\t.\t{strand}\t.\tID={trna_name}.exon2;Parent={trna_name};\n"
+                            f"{contig}\ttRNAScan-SE\texon\t{intron_start + 1}\t{start}\t.\t{strand}\t.\tID={trna_name}.exon2;Parent={trna_name};\n"
                         )
                     else:
                         outfile.write(
                             f"{contig}\ttRNAScan-SE\texon\t{end}\t{start}\t.\t{strand}\t.\tID={trna_name}.exon1;Parent={trna_name};\n"
                         )
 
-    # generate training directory ontop of the dir that is passed
-    tmpdir = os.path.join(folder, f"trnascan-{uuid.uuid4()}")
-    if os.path.isdir(tmpdir):
-        shutil.rmtree(tmpdir)
-    os.makedirs(tmpdir)
+    # generate isolated temporary directory inside folder (or system tmpdir)
+    base_dir = folder if folder else tempfile.gettempdir()
+    tmpdir = os.path.join(base_dir, f"trnascan-{uuid.uuid4()}")
+    os.makedirs(tmpdir, exist_ok=True)
     tRNAout = os.path.join(tmpdir, "tRNAscan.out")
     tRNAlenOut = os.path.join(tmpdir, "tRNAscan.len-filtered.out")
     cmd = [
@@ -201,12 +201,12 @@ def run_trnascan(genome, predictions, cpus=1, folder="/tmp", log=sys.stderr.writ
         str(cpus),
         os.path.abspath(genome),
     ]
-    with tempfile.TemporaryDirectory() as tmpdirname:
-        runSubprocess(cmd, log, cwd=tmpdirname)
+    try:
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            runSubprocess(cmd, log, cwd=tmpdirname)
 
-    # enforce NCBI length rules
-    with open(tRNAlenOut, "w") as lenOut:
-        with open(tRNAout, "r") as infile:
+        # enforce NCBI length rules (1-based inclusive)
+        with open(tRNAlenOut, "w") as lenOut, open(tRNAout, "r") as infile:
             for line in infile:
                 if (
                     line.startswith("Sequence")
@@ -215,21 +215,19 @@ def run_trnascan(genome, predictions, cpus=1, folder="/tmp", log=sys.stderr.writ
                 ):
                     lenOut.write(f"{line}")
                 else:
-                    cols = line.split("\t")
-                    start = cols[2]
-                    end = cols[3]
-                    if int(start) < int(end):
-                        length = abs(int(end) - int(start))
-                    else:
-                        length = abs(int(start) - int(end))
-                    if length < 50 or length > 150:
+                    cols = line.strip().split("\t")
+                    if len(cols) < 4:
                         continue
-                    else:
+                    try:
+                        length = abs(int(cols[3]) - int(cols[2])) + 1
+                    except ValueError:
+                        continue
+                    if 50 <= length <= 150:
                         lenOut.write(f"{line}")
-    # convert to GFF3 format
-    _trnaraw2gff3(tRNAlenOut, predictions)
-    # if os.path.isdir(tmpdir):
-    #    shutil.rmtree(tmpdir)
+        # convert to GFF3 format
+        _trnaraw2gff3(tRNAlenOut, predictions)
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
     return 0
 
@@ -244,6 +242,7 @@ def train_glimmerhmm(
     folder="/tmp",
     asm_size=None,
     log=sys.stderr.write,
+    cpus=1,
 ):
     """
     Train a GlimmerHMM model using the provided genome and training data, and optimize parameters through grid search.
@@ -381,12 +380,24 @@ def train_glimmerhmm(
 
     # generate glimmer training input
     # load gff3 into dictionary
-    if isinstance(train_gff, str):
+    if isinstance(train_gff, (str, os.PathLike)):
         Genes = gff2dict(
-            os.path.abspath(train_gff), os.path.abspath(genome), logger=log
+            os.path.abspath(os.fspath(train_gff)), os.path.abspath(genome), logger=log
         )
+        fa = fasta2dict(genome)
+        for k, v in Genes.items():
+            if "train_dna" not in v or "train_coords" not in v:
+                if not v.get("CDS") or not v["CDS"][0]:
+                    continue
+                cds_sorted = sorted(v["CDS"][0], key=lambda x: x[0])
+                cstart = max(0, cds_sorted[0][0] - 1000)
+                cend = min(len(fa[v["contig"]]), cds_sorted[-1][1] + 1000)
+                v["train_dna"] = fa[v["contig"]][cstart:cend]
+                v["train_coords"] = [(x[0] - cstart, x[1] - cstart) for x in v["CDS"][0]]
     elif isinstance(train_gff, dict):
         Genes = train_gff
+    else:
+        raise TypeError(f"Expected train_gff path or dict, got {type(train_gff).__name__}")
     glimmExons = os.path.join(tmpdir, "glimmer.exons")
     glimmFasta = os.path.join(tmpdir, "glimmer.fasta")
 
@@ -409,59 +420,53 @@ def train_glimmerhmm(
     train_end = time.time()
     train_elapsed = time.strftime("%H:%M:%S", time.gmtime(train_end - time_start))
 
-    # now we can test the trained model
-    test_training(TrainData, test_models, tmpdir, tool="glimmerhmm")
-    # log.info(
-    #    "Initial training completed in {}s\n{}".format(
-    #        train_elapsed, json.dumps(init_train, indent=2, default=str)
-    #    )
-    # )
-
-    # we can start with some obvious changes/updates to the config, add split penalty and ensure intergenic is larger than default
+    # Update config cleanly without duplicating keys
     glimmCFG = os.path.join(tmpdir, "train", "train_0_100.cfg")
     os.rename(glimmCFG, glimmCFG + ".bak")
-    # calculate mean intergenic size based on genome, but never lower than 1 kb
     min_intergenic = 200.0
     mean_intergenic = 1000.0
     if asm_size:
-        min_intergenic = round((asm_size / 1e6), 0)
-        if min_intergenic < 200.0:
-            min_intergenic = 200.0
-        mean_intergenic = round((asm_size / 1e6) * 3, 0)
-        if mean_intergenic < 1000.0:
-            mean_intergenic = 1000.0
+        min_intergenic = max(200.0, round(asm_size / 1e6, 0))
+        mean_intergenic = max(1000.0, round((asm_size / 1e6) * 3, 0))
+    init_cfg = _glimmer_config(glimmCFG + ".bak")
+    init_cfg["split_penalty"] = 2
+    init_cfg["use_intron_distrib"] = 0
+    init_cfg["MeanIntergen"] = mean_intergenic
+    init_cfg["intergenic_val"] = min_intergenic
+    init_cfg["intergenic_penalty"] = 25
+    init_cfg["BoostSplice"] = 0
+    init_cfg["BoostSgl"] = 0
     with open(glimmCFG, "w") as outfile:
-        with open(glimmCFG + ".bak", "r") as infile:
-            for line in infile:
-                if line.startswith("split_penalty"):
-                    outfile.write("split_penalty 2\n")
-                    outfile.write("use_intron_distrib 0\n")
-                elif line.startswith("MeanIntergen"):
-                    outfile.write(f"MeanIntergen {mean_intergenic}\n")
-                    outfile.write(f"intergenic_val {min_intergenic}\n")
-                    outfile.write("intergenic_penalty 25\n")
-                elif line.startswith("BoostExon"):
-                    outfile.write(line)
-                    outfile.write("BoostSplice 0\n")
-                    outfile.write("BoostSgl 0\n")
-                else:
-                    outfile.write(line)
+        for k, v in init_cfg.items():
+            outfile.write(f"{k} {v}\n")
+
     # write the test models to their own directory
-    if not os.path.isdir(os.path.join(tmpdir, "test")):
-        os.makedirs(os.path.join(tmpdir, "test"))
+    test_dir = os.path.join(tmpdir, "test")
+    if not os.path.isdir(test_dir):
+        os.makedirs(test_dir)
         for k, v in test_models.items():
-            with open(os.path.join(tmpdir, "test", f"{k}.fa"), "w") as outfile:
+            with open(os.path.join(test_dir, f"{k}.fa"), "w") as outfile:
                 outfile.write(f">{k}\n{softwrap(v['train_dna'])}\n")
 
-    # if optimize passed, then insert grid search logic here
+    def _score_key(r):
+        return (
+            r["average_aed"],
+            reversor(r["nucleotide_precision"]),
+            reversor(r["exon_precision"]),
+            reversor(r["gene_precision"]),
+        )
+
+    # Evaluate baseline before optimization
     base_cfg = _glimmer_config(glimmCFG)
+    baseline_train = test_training(
+        TrainData, test_models, tmpdir, tool="glimmerhmm", cpus=cpus, log=log
+    )
+
     optimize_dir = os.path.join(tmpdir, "optimize")
-    if not os.path.isdir(optimize_dir):
-        os.makedirs(optimize_dir)
+    os.makedirs(optimize_dir, exist_ok=True)
 
     # get the parameters to try to optimize
     grid_search = _load_training_parameters(TrainData)
-    # now run the grid search
     best_params = {}
     for k, v in grid_search.items():
         res = {}
@@ -470,25 +475,17 @@ def train_glimmerhmm(
             new_cfg[k] = i
             new_train = os.path.join(optimize_dir, f"train_{k}_{i}")
             _new_glimmer_train_data(TrainData, new_cfg, new_train)
-            r = test_training(new_train, test_models, tmpdir, tool="glimmerhmm")
+            try:
+                r = test_training(
+                    new_train, test_models, tmpdir, tool="glimmerhmm", cpus=cpus, log=log
+                )
+            finally:
+                shutil.rmtree(new_train, ignore_errors=True)
             res[i] = r
-        # print("grid search for {}".format(k))
-        # print(json.dumps(res, indent=2))
-        sRes = sorted(
-            res.items(),
-            key=lambda x: (
-                x[1]["average_aed"],
-                reversor(x[1]["nucleotide_precision"]),
-                reversor(x[1]["exon_precision"]),
-                reversor(x[1]["gene_precision"]),
-            ),
-        )
-        # print("best result for {} is {}".format(k, sRes[0]))
+        sRes = sorted(res.items(), key=lambda x: _score_key(x[1]))
         best_params[k] = sRes[0]
-        # print("------------------------------")
-    # print("------- best params ---------")
-    # print(json.dumps(best_params, indent=2))
-    # now update config with best params
+
+    # apply best params and verify they don't regress relative to baseline
     os.rename(glimmCFG, glimmCFG + ".init")
     with open(glimmCFG, "w") as outfile:
         for k, v in base_cfg.items():
@@ -497,7 +494,13 @@ def train_glimmerhmm(
             else:
                 outfile.write(f"{k} {v}\n")
 
-    final_train = test_training(TrainData, test_models, tmpdir, tool="glimmerhmm")
+    final_train = test_training(
+        TrainData, test_models, tmpdir, tool="glimmerhmm", cpus=cpus, log=log
+    )
+    if _score_key(final_train) > _score_key(baseline_train):
+        shutil.copyfile(glimmCFG + ".init", glimmCFG)
+        final_train = baseline_train
+
     optimize_end = time.time()
     optimize_elapsed = time.strftime("%H:%M:%S", time.gmtime(optimize_end - train_end))
     if hasattr(log, "info"):
@@ -554,7 +557,7 @@ def run_glimmerhmm(
             outfile.write("##gff-version 3\n")
             exonCounts = {}
             GeneCount = 1
-            skipList = []
+            skipList = set()
             idsSeen = {}
             with open(input, "r") as infile:
                 for i, line in enumerate(infile):
@@ -598,10 +601,9 @@ def run_glimmerhmm(
                     if Parent and Parent in skipList:
                         continue
                     if feature == "mRNA":
-                        genelen = int(end) - int(start)
+                        genelen = int(end) - int(start) + 1
                         if genelen < 150:
-                            if ID not in skipList:
-                                skipList.append(ID)
+                            skipList.add(ID)
                             continue
                         geneID = f"{contig}-g{GeneCount}"
                         transID = f"{contig}-g{GeneCount}.t1"
@@ -687,15 +689,11 @@ def run_glimmerhmm(
                                     )
                                 )
 
-    glimmerRaw = os.path.join(
-        folder,
-        f"{os.path.basename(genome)}.{str(uuid.uuid4())[:8]}.glimmerHMM.output.raw",
-    )
-    # glimmer write a temp file so if running multiprocessing this is a problem
-    # so run it from a unique temp location
-    # also note that running glimmerhmm directly like this can only run a single contig
+    glimmer_bin = which_path("glimmerhmm")
+    if not glimmer_bin:
+        raise FileNotFoundError("glimmerhmm executable not found in PATH")
     cmd = [
-        which_path("glimmerhmm"),
+        glimmer_bin,
         os.path.abspath(genome),
         os.path.abspath(train_data),
         "-g",
@@ -704,6 +702,7 @@ def run_glimmerhmm(
         "1",
     ]
     with tempfile.TemporaryDirectory() as tmpdirname:
+        glimmerRaw = os.path.join(tmpdirname, "glimmerHMM.output.raw")
         runSubprocess(
             cmd,
             log,
@@ -712,11 +711,8 @@ def run_glimmerhmm(
             monitor_memory=True,
             process_name=f"glimmerhmm-{os.path.basename(genome)}",
         )
-    # now convert to proper GFF3 format
-    _glimmer2gff3(glimmerRaw, predictions)
-
-    if os.path.isfile(glimmerRaw):
-        os.remove(glimmerRaw)
+        # now convert to proper GFF3 format
+        _glimmer2gff3(glimmerRaw, predictions)
 
     return 0
 
@@ -837,7 +833,7 @@ def _train_genemark_self(genome, genemark_mod, fungus, tmpdir, cpus, folder, log
     cmd += ["--sequence", os.path.basename(genome)]
 
     try:
-        runSubprocess(cmd, log, cwd=folder)
+        runSubprocess(cmd, log, cwd=folder, raise_not_exit=True)
         return True
     except Exception as e:
         if hasattr(log, "error"):
@@ -1227,93 +1223,69 @@ def _generate_genemark_hints_for_subset(train_gff, output_hints, subset_genome):
         return False
 
 
-def _generate_genemark_hints_from_alignments(
-    transcript_alignments=None, protein_alignments=None, output_hints=None
+def collect_genemark_intron_hints_from_alignments(
+    transcript_alignments=None, protein_alignments=None
 ):
-    """Generate GeneMark hints from transcript and/or protein alignments."""
+    """Collect GeneMark ProtHint intron rows grouped by contig from alignment GFF3s.
+
+    Returns:
+        dict[str, list[list[str]]]: Mapping of contig -> list of GFF3 column lists.
+    """
+    hints_by_contig = {}
+
+    def _add_from_file(path, src_tag):
+        parsed = alignments2dict(path, {})
+        for align_data in parsed.values():
+            contig = align_data["contig"]
+            strand = align_data["strand"]
+            exons = sorted(align_data.get("mRNA", []), key=lambda seg: seg[0])
+            if len(exons) < 2:
+                continue
+            for i in range(len(exons) - 1):
+                intron_start = exons[i][1] + 1
+                intron_end = exons[i + 1][0] - 1
+                if intron_start <= intron_end:
+                    hints_by_contig.setdefault(contig, []).append(
+                        [
+                            contig,
+                            "ProtHint",
+                            "intron",
+                            str(intron_start),
+                            str(intron_end),
+                            "1",
+                            strand,
+                            ".",
+                            f"src={src_tag}",
+                        ]
+                    )
+
+    if transcript_alignments and isinstance(transcript_alignments, str) and os.path.isfile(transcript_alignments):
+        _add_from_file(transcript_alignments, "E")
+    if protein_alignments and isinstance(protein_alignments, str) and os.path.isfile(protein_alignments):
+        _add_from_file(protein_alignments, "P")
+    return hints_by_contig
+
+
+def _generate_genemark_hints_from_alignments(
+    transcript_alignments=None,
+    protein_alignments=None,
+    output_hints=None,
+    contig_filter=None,
+    log=None,
+):
+    """Generate GeneMark ProtHint intron hints from transcript and/or protein alignments."""
     try:
-        hints = []
+        hints_by_contig = collect_genemark_intron_hints_from_alignments(
+            transcript_alignments=transcript_alignments,
+            protein_alignments=protein_alignments,
+        )
+        if contig_filter is not None:
+            hints = hints_by_contig.get(contig_filter, [])
+        else:
+            hints = [row for rows in hints_by_contig.values() for row in rows]
 
-        # Process transcript alignments (RNA-Seq evidence)
-        if transcript_alignments:
-            from gfftk.gff import gff2dict
-
-            if isinstance(transcript_alignments, str):
-                alignments = gff2dict(transcript_alignments, None)
-            else:
-                alignments = transcript_alignments
-
-            for align_id, align_data in alignments.items():
-                if align_data.get("type") == "match" or "exon" in align_data:
-                    contig = align_data["contig"]
-                    strand = align_data["strand"]
-
-                    # Generate intron hints from exon gaps
-                    exons = align_data.get("exon", [])
-                    if len(exons) > 1:
-                        # Sort exons by position
-                        exons = sorted(exons, key=lambda x: x["location"][0])
-
-                        for i in range(len(exons) - 1):
-                            intron_start = exons[i]["location"][1] + 1
-                            intron_end = exons[i + 1]["location"][0] - 1
-
-                            if intron_start < intron_end:
-                                hints.append(
-                                    [
-                                        contig,
-                                        "ProtHint",
-                                        "intron",
-                                        str(intron_start),
-                                        str(intron_end),
-                                        "1",
-                                        strand,
-                                        ".",
-                                        "src=E",  # E for expression/transcript
-                                    ]
-                                )
-
-        # Process protein alignments
-        if protein_alignments:
-            from gfftk.gff import gff2dict
-
-            if isinstance(protein_alignments, str):
-                alignments = gff2dict(protein_alignments, None)
-            else:
-                alignments = protein_alignments
-
-            for align_id, align_data in alignments.items():
-                if align_data.get("type") == "match" or "HSP" in align_data:
-                    contig = align_data["contig"]
-                    strand = align_data["strand"]
-
-                    # Generate intron hints from HSP gaps
-                    hsps = align_data.get("HSP", [])
-                    if len(hsps) > 1:
-                        # Sort HSPs by position
-                        hsps = sorted(hsps, key=lambda x: x["location"][0])
-
-                        for i in range(len(hsps) - 1):
-                            intron_start = hsps[i]["location"][1] + 1
-                            intron_end = hsps[i + 1]["location"][0] - 1
-
-                            if intron_start < intron_end:
-                                hints.append(
-                                    [
-                                        contig,
-                                        "ProtHint",
-                                        "intron",
-                                        str(intron_start),
-                                        str(intron_end),
-                                        "1",
-                                        strand,
-                                        ".",
-                                        "src=P",  # P for protein
-                                    ]
-                                )
-
-        # Write hints file
         if output_hints and hints:
+            hints.sort(key=lambda r: (r[0], int(r[3]), int(r[4])))
             with open(output_hints, "w") as f:
                 f.write("##gff-version 3\n")
                 for hint in hints:
@@ -1321,8 +1293,9 @@ def _generate_genemark_hints_from_alignments(
             return True
 
         return len(hints) > 0
-
     except Exception as e:
+        if log is not None and hasattr(log, "warning"):
+            log.warning(f"Failed to generate GeneMark alignment hints: {e}")
         return False
 
 
@@ -1362,7 +1335,7 @@ def _train_genemark_supervised(
         cmd.append("--fungus")
 
     try:
-        runSubprocess(cmd, log, cwd=tmpdir)
+        runSubprocess(cmd, log, cwd=tmpdir, raise_not_exit=True)
         return True
     except Exception as e:
         if hasattr(log, "error"):
@@ -1419,7 +1392,7 @@ def _train_genemark_hybrid(
         )
 
     try:
-        runSubprocess(cmd, log, cwd=tmpdir)
+        runSubprocess(cmd, log, cwd=tmpdir, raise_not_exit=True)
         return True
     except Exception as e:
         if hasattr(log, "error"):
@@ -1647,47 +1620,44 @@ def run_genemark(
     """
     # run genemark, note gmhmme3 only works on a single contig
     # and need to have both genome and training file in working directory
-    tmpout = os.path.basename(predictions) + ".gtf"
-    cmd = [
-        "gmhmme3",
-        "-f",
-        "gtf",
-        "-k",
-        "0.03",
-        "-m",
-        os.path.basename(train_data),
-        "-o",
-        tmpout,
-    ]
+    # Run gmhmme3 inside an isolated per-call temp dir to prevent parallel
+    # TOCTOU races on gmhmm.mod and SameFileError on 0-byte hints.
+    use_hints = bool(hints and checkfile(hints))
+    with tempfile.TemporaryDirectory() as workdir:
+        genome_name = os.path.basename(genome)
+        mod_name = os.path.basename(train_data)
+        tmpout = os.path.basename(predictions) + ".gtf"
+        shutil.copy2(os.path.abspath(genome), os.path.join(workdir, genome_name))
+        shutil.copy2(os.path.abspath(train_data), os.path.join(workdir, mod_name))
 
-    # Add hints file if provided
-    if hints and os.path.isfile(hints):
-        cmd.extend(["-d", os.path.basename(hints)])
-        if hasattr(log, "info"):
-            log.info(f"Using hints file for GeneMark: {os.path.basename(hints)}")
+        cmd = [
+            "gmhmme3",
+            "-f",
+            "gtf",
+            "-k",
+            "0.03",
+            "-m",
+            mod_name,
+            "-o",
+            tmpout,
+        ]
+        if use_hints:
+            hints_name = os.path.basename(hints)
+            shutil.copy2(os.path.abspath(hints), os.path.join(workdir, hints_name))
+            cmd.extend(["-d", hints_name])
+            if hasattr(log, "info"):
+                log.info(f"Using hints file for GeneMark: {hints_name}")
 
-    cmd.append(os.path.basename(genome))
-
-    workdir = os.path.dirname(genome)
-    genemark_mod = os.path.join(workdir, os.path.basename(train_data))
-    if not checkfile(genemark_mod):
-        shutil.copy(os.path.abspath(train_data), genemark_mod)
-
-    # Copy hints file to working directory if provided
-    if hints and os.path.isfile(hints):
-        hints_copy = os.path.join(workdir, os.path.basename(hints))
-        if not checkfile(hints_copy):
-            shutil.copy(os.path.abspath(hints), hints_copy)
-
-    runSubprocess(
-        cmd,
-        log,
-        cwd=workdir,
-        monitor_memory=True,
-        process_name=f"genemark-{os.path.basename(genome)}",
-        output_filter=_genemark_output_filter,
-    )
-    Genes = gtf2dict(os.path.join(workdir, tmpout), genome)
+        cmd.append(genome_name)
+        runSubprocess(
+            cmd,
+            log,
+            cwd=workdir,
+            monitor_memory=True,
+            process_name=f"genemark-{genome_name}",
+            output_filter=_genemark_output_filter,
+        )
+        Genes = gtf2dict(os.path.join(workdir, tmpout), genome)
     Cleaned = {}
     for k, v in natsorted(Genes.items()):
         new_gene = f"{v['contig']}-genemark.{k.replace('_g', '')}"
@@ -1734,31 +1704,28 @@ def train_snap(
                 for genes in v:
                     gd = GeneDict.get(genes)
                     for i in range(0, len(gd["ids"])):
-                        for num, c in enumerate(gd["CDS"][i]):
+                        cds_list = gd["CDS"][i]
+                        n_cds = len(cds_list)
+                        for num, c in enumerate(cds_list):
                             if gd["strand"] == "+":
                                 start = c[0]
                                 end = c[1]
                             else:
                                 start = c[1]
                                 end = c[0]
-                            if num == 0:
-                                outfile.write(
-                                    "Einit\t{:}\t{:}\t{:}\n".format(
-                                        start, end, gd["ids"][i]
-                                    )
-                                )
-                            elif num == len(gd["CDS"][i]) - 1:
-                                outfile.write(
-                                    "Eterm\t{:}\t{:}\t{:}\n".format(
-                                        start, end, gd["ids"][i]
-                                    )
-                                )
+                            if n_cds == 1:
+                                feature_label = "Esngl"
+                            elif num == 0:
+                                feature_label = "Einit"
+                            elif num == n_cds - 1:
+                                feature_label = "Eterm"
                             else:
-                                outfile.write(
-                                    "Exon\t{:}\t{:}\t{:}\n".format(
-                                        start, end, gd["ids"][i]
-                                    )
+                                feature_label = "Exon"
+                            outfile.write(
+                                "{}\t{}\t{}\t{}\n".format(
+                                    feature_label, start, end, gd["ids"][i]
                                 )
+                            )
 
     # generate training directory ontop of the dir that is passed
     tmpdir = os.path.join(folder, "snap")
@@ -1774,9 +1741,7 @@ def train_snap(
         Genes = gff2dict(train_gff, genome)
     elif isinstance(train_gff, dict):
         Genes = train_gff
-    scaff2genes = {}
-
-    # load genome into dicrionary
+    # load genome into dictionary
     SeqRecords = fasta2dict(genome)
 
     # sort the dictionary
@@ -1787,7 +1752,7 @@ def train_snap(
     sortedGenes = OrderedDict(sGenes)
     scaff2genes = {}
     for k, v in list(sortedGenes.items()):
-        if not v["contig"] in scaff2genes:
+        if v["contig"] not in scaff2genes:
             scaff2genes[v["contig"]] = [k]
         else:
             scaff2genes[v["contig"]].append(k)
@@ -1808,7 +1773,7 @@ def train_snap(
     trainingFasta = os.path.join(tmpdir, "snap-training.scaffolds.fasta")
     with open(trainingFasta, "w") as outfile:
         for title, seq in SeqRecords.items():
-            if title in list(scaff2genes.keys()):
+            if title in scaff2genes:
                 outfile.write(">{:}\n{:}\n".format(title, softwrap(seq)))
 
     # convert to ZFF format
@@ -1832,15 +1797,18 @@ def train_snap(
     cmd = ["fathom", "uni.ann", "uni.dna", "-export", "1000", "-plus"]
     runSubprocess(cmd, log, cwd=tmpdir)
 
-    cmd = ["forge", "-min-intron", "10", "-lcmask", "export.ann", "export.dna"]
+    cmd = ["forge", "-min-intron", str(minintron), "-lcmask", "export.ann", "export.dna"]
     runSubprocess(cmd, log, cwd=tmpdir)
 
-    cmd = ["perl", which_path("hmm-assembler.pl"), "-r", "snap-trained", "."]
+    hmm_assembler = which_path("hmm-assembler.pl")
+    if not hmm_assembler:
+        raise FileNotFoundError("hmm-assembler.pl not found in PATH")
+    cmd = ["perl", hmm_assembler, "-r", "snap-trained", "."]
     runSubprocess(cmd, log, stdout=snapHMM, cwd=tmpdir)
 
     # now we can test the trained model
     train_elapsed = time.strftime("%H:%M:%S", time.gmtime(time.time() - train_start))
-    init_train = test_training(snapHMM, test_models, tmpdir, tool="snap")
+    init_train = test_training(snapHMM, test_models, tmpdir, tool="snap", log=log)
     if hasattr(log, "info"):
         log.info(
             "Initial training completed in {}s\n{}".format(
@@ -1968,12 +1936,7 @@ def run_snap(genome, train_data, predictions, folder="/tmp", log=sys.stderr.writ
         dict2gff3(Genes, output)
         return 0
 
-    # run snap here
-    snapRaw = os.path.join(
-        folder,
-        f"{os.path.basename(genome)}.{str(uuid.uuid4())[:8]}.snap-prediction-raw.gff",
-    )
-    # now run SNAP prediction
+    # now run SNAP prediction inside isolated tmpdirname
     cmd = [
         "snap",
         "-gff",
@@ -1982,6 +1945,7 @@ def run_snap(genome, train_data, predictions, folder="/tmp", log=sys.stderr.writ
         os.path.abspath(genome),
     ]
     with tempfile.TemporaryDirectory() as tmpdirname:
+        snapRaw = os.path.join(tmpdirname, "snap-prediction-raw.gff")
         runSubprocess(
             cmd,
             log,
@@ -1990,11 +1954,8 @@ def run_snap(genome, train_data, predictions, folder="/tmp", log=sys.stderr.writ
             monitor_memory=True,
             process_name=f"snap-{os.path.basename(genome)}",
         )
-    # convert zff to proper gff3
-    gene_stats = _rawgff2gff3(snapRaw, genome, predictions)
-    # clean up raw
-    if os.path.isfile(snapRaw):
-        os.remove(snapRaw)
+        # convert zff to proper gff3
+        gene_stats = _rawgff2gff3(snapRaw, genome, predictions)
     return gene_stats
 
 
@@ -2197,24 +2158,28 @@ def parse_augustus_gff3(aug, hiq_support=90):
     os.rename(aug, bak)
     with open(aug, "w") as outfile:
         outfile.write("##gff-version 3\n")
-        with open(bak, "r") as augustus:
+    tmp_out = aug + ".tmp"
+    try:
+        with open(tmp_out, "w") as outfile, open(bak, "r") as augustus:
             for pred in readBlocks(augustus, "# start gene"):
-                values = []
+                if not pred:
+                    continue
+                if pred[0].startswith("# This output") or pred[0].startswith(
+                    "##gff-version 3"
+                ):
+                    continue
                 geneID = ""
-                support = ""
+                support_val = 0.0
                 gfflines = []
-                if pred[0].startswith("# This output"):
-                    continue
-                if pred[0].startswith("##gff-version 3"):
-                    continue
                 for line in pred:
-                    line = line.replace("\n", "")
+                    line = line.rstrip("\r\n")
                     if line.startswith("# start gene"):
-                        geneID = line.split(" ")[-1]
-                        values.append(geneID)
+                        geneID = line.strip().split()[-1]
                     elif line.startswith("# % of transcript supported by hints"):
-                        support = line.split(" ")[-1]
-                        values.append(support)
+                        try:
+                            support_val = float(line.strip().split()[-1])
+                        except (ValueError, IndexError):
+                            support_val = 0.0
                     elif not line.startswith("#"):
                         if (
                             "\tgene\t" in line
@@ -2223,15 +2188,16 @@ def parse_augustus_gff3(aug, hiq_support=90):
                         ):
                             gfflines.append(line.split("\t"))
                 ex_count = 0
+                source_tag = "augustus-hiq" if support_val >= hiq_support else "augustus"
                 for x in gfflines:
+                    if len(x) < 9:
+                        continue
                     x[5] = "."
                     x[8] = x[8].replace(geneID, f"{x[0]}-{geneID}")
-                    if float(support) >= hiq_support:
-                        x[1] = "augustus-hiq"
-                    else:
-                        x[1] = "augustus"
+                    x[1] = source_tag
                     if x[2] == "transcript":
                         x[2] = "mRNA"
+                        ex_count = 0
                     outfile.write("{}\n".format("\t".join(x)))
                     if x[2] == "CDS":
                         x[2] = "exon"
@@ -2239,6 +2205,10 @@ def parse_augustus_gff3(aug, hiq_support=90):
                         x[8] = x[8].replace(".cds", f".exon{ex_count}")
                         x[7] = "."
                         outfile.write("{}\n".format("\t".join(x)))
+        os.replace(tmp_out, aug)
+    finally:
+        if os.path.exists(tmp_out):
+            os.remove(tmp_out)
     os.remove(bak)
 
 
@@ -2278,22 +2248,26 @@ def train_augustus(
     OPTIMIZE = which_path("optimize_augustus.pl")
     NEW_SPECIES = which_path("new_species.pl")
 
-    if not OPTIMIZE:
-        if env["AUGUSTUS_BASE"]:
-            p = os.path.join(env["AUGUSTUS_BASE"], "optimize_augustus.pl")
-            if os.path.isfile(p):
-                OPTIMIZE = p
-    if not NEW_SPECIES:
-        if env["AUGUSTUS_BASE"]:
-            p = os.path.join(env["AUGUSTUS_BASE"], "new_species.pl")
-            if os.path.isfile(p):
-                NEW_SPECIES = p
-    # need a check here if any of above are none
-    for x in [OPTIMIZE, NEW_SPECIES]:
-        if not x:
-            raise Exception(
-                "Missing Augustus training scripts, ensure that the augustus scripts directory is in your PATH"
-            )
+    if not OPTIMIZE and env["AUGUSTUS_BASE"]:
+        p = os.path.join(env["AUGUSTUS_BASE"], "optimize_augustus.pl")
+        if os.path.isfile(p):
+            OPTIMIZE = p
+    if not NEW_SPECIES and env["AUGUSTUS_BASE"]:
+        p = os.path.join(env["AUGUSTUS_BASE"], "new_species.pl")
+        if os.path.isfile(p):
+            NEW_SPECIES = p
+    if optimize and not OPTIMIZE:
+        raise Exception(
+            "Missing optimize_augustus.pl script, ensure that the augustus scripts directory is in your PATH"
+        )
+    if not (optimize and optimize is not True) and not NEW_SPECIES:
+        raise Exception(
+            "Missing new_species.pl script, ensure that the augustus scripts directory is in your PATH"
+        )
+    if not env.get("AUGUSTUS_CONFIG") or not os.path.isdir(env["AUGUSTUS_CONFIG"]):
+        raise RuntimeError(
+            "AUGUSTUS_CONFIG_PATH is not set or does not point to a valid directory"
+        )
 
     if not species:
         species = str(uuid.uuid4())
@@ -2309,9 +2283,13 @@ def train_augustus(
     # for augustus training needs to be in genbank format
     trainingset = os.path.join(tmpdir, "augustus.training.gb")
 
-    # test gb_io
     gb_total, _ = gff3_to_gbio(
-        genome, train_gff, trainingset, train_test=False, offset=1000, lowercase=True
+        genome,
+        train_gff,
+        trainingset,
+        train_test=bool(optimize),
+        offset=1000,
+        lowercase=True,
     )
 
     # copy over augustus training files/dirs you'll need
@@ -2342,19 +2320,24 @@ def train_augustus(
             os.path.join(env["AUGUSTUS_CONFIG"], "species", optimize),
             os.path.join(tmpdir, "species", species),
         )
-        # now need to rename the files
-        files = []
-        for f in os.listdir(os.path.join(tmpdir, "species", species)):
-            files.append(os.path.join(tmpdir, "species", species, f))
-        for x in files:
-            if "parameters.cfg" in x:
-                with open(x.replace(optimize, species), "w") as outfile:
-                    with open(x, "r") as infile:
-                        for line in infile:
-                            outfile.write(line.replace(optimize, species))
-                os.remove(x)
-            else:
-                os.rename(x, x.replace(optimize, species))
+        # rename only basename inside species directory (never parent paths)
+        species_dir = os.path.join(tmpdir, "species", species)
+        for fname in os.listdir(species_dir):
+            src_path = os.path.join(species_dir, fname)
+            if not os.path.isfile(src_path):
+                continue
+            new_fname = fname.replace(optimize, species)
+            dst_path = os.path.join(species_dir, new_fname)
+            if "parameters.cfg" in fname:
+                tmp_cfg = dst_path + ".tmp"
+                with open(src_path, "r") as infile, open(tmp_cfg, "w") as outfile:
+                    for line in infile:
+                        outfile.write(line.replace(optimize, species))
+                os.replace(tmp_cfg, dst_path)
+                if dst_path != src_path:
+                    os.remove(src_path)
+            elif dst_path != src_path:
+                os.rename(src_path, dst_path)
         # see what initial results are
         aug_init_training = os.path.join(tmpdir, "augustus.initial.training.txt")
         init_train = test_augustus_predictions(
@@ -2364,7 +2347,6 @@ def train_augustus(
             log.info(f"Augustus initial training results:\n{init_train}")
         else:
             log(f"Augustus initial training results:\n{init_train}")
-        # so idea here is to copy over existing and then run optimize augustus on it
         optimize_cmd = [
             OPTIMIZE,
             f"--AUGUSTUS_CONFIG_PATH={tmpdir}",
@@ -2379,7 +2361,9 @@ def train_augustus(
                 log.debug(f"{' '.join(optimize_cmd)}")
             else:
                 log(f"{' '.join(optimize_cmd)}")
-            subprocess.run(optimize_cmd, cwd=tmpdir, stdout=logfile, stderr=logfile)
+            subprocess.run(
+                optimize_cmd, cwd=tmpdir, stdout=logfile, stderr=logfile, check=True
+            )
     else:
         new_species_cmd = [
             NEW_SPECIES,
@@ -2398,12 +2382,14 @@ def train_augustus(
                 log.debug(f"{' '.join(new_species_cmd)}")
             else:
                 log(f"{' '.join(new_species_cmd)}")
-            subprocess.run(new_species_cmd, stdout=logfile, stderr=logfile)
+            subprocess.run(new_species_cmd, stdout=logfile, stderr=logfile, check=True)
             if hasattr(log, "debug"):
                 log.debug(f"{' '.join(etraining_cmd)}")
             else:
                 log(f"{' '.join(etraining_cmd)}")
-            subprocess.run(etraining_cmd, cwd=tmpdir, stdout=logfile, stderr=logfile)
+            subprocess.run(
+                etraining_cmd, cwd=tmpdir, stdout=logfile, stderr=logfile, check=True
+            )
 
         # see if optimize is True
         if optimize and optimize is True:
@@ -2415,7 +2401,6 @@ def train_augustus(
                 log.info(f"Augustus initial training results:\n{init_train}")
             else:
                 log(f"Augustus initial training results:\n{init_train}")
-            # so idea here is to copy over existing and then run optimize augustus on it
             optimize_cmd = [
                 OPTIMIZE,
                 f"--AUGUSTUS_CONFIG_PATH={tmpdir}",
@@ -2430,12 +2415,19 @@ def train_augustus(
                     log.debug(f"{' '.join(optimize_cmd)}")
                 else:
                     log(f"{' '.join(optimize_cmd)}")
-                subprocess.run(optimize_cmd, cwd=tmpdir, stdout=logfile, stderr=logfile)
+                subprocess.run(
+                    optimize_cmd, cwd=tmpdir, stdout=logfile, stderr=logfile, check=True
+                )
 
     # now predict the test to see accuracy
-    # now we can test the trained model
     init_train = test_training(
-        species, test_models, tmpdir, tool="augustus", aug_config_dir=tmpdir
+        species,
+        test_models,
+        tmpdir,
+        tool="augustus",
+        aug_config_dir=tmpdir,
+        cpus=cpus,
+        log=log,
     )
     train_elapsed = time.strftime("%H:%M:%S", time.gmtime(time.time() - train_start))
     if hasattr(log, "info"):
@@ -2487,7 +2479,7 @@ def test_augustus_predictions(config_dir, species, trainingset, output):
         f"{trainingset}.test",
     ]
     with open(output, "w") as initrain:
-        subprocess.run(aug_cmd, stdout=initrain)
+        subprocess.run(aug_cmd, stdout=initrain, check=True)
 
     train_results = getTrainResults(output)
     trainTable = [
@@ -2618,6 +2610,8 @@ def prot_alignments_to_hints(file):
                     ID = x.replace("ID=", "")
                 elif x.startswith("Target="):
                     Target = x.replace("Target=", "").split(" ")[0]
+            if not ID:
+                continue
             if ID not in Genes:
                 Genes[ID] = {
                     "id": ID,
@@ -2635,70 +2629,76 @@ def prot_alignments_to_hints(file):
             Output[v["contig"]] = []
         if v["strand"] == "+":
             sortedCDS = sorted(v["loc"], key=lambda tup: tup[0])
-            for i, x in enumerate(sortedCDS):  # loop through tuples
-                Output[v["contig"]].append(
-                    [
-                        v["contig"],
-                        "xnt2h",
-                        "CDSpart",
-                        x[0] - 15,
-                        x[1] + 15,
-                        ".",
-                        v["strand"],
-                        ".",
-                        f"src=XNT;grp={v['target']};pri=4",
-                    ]
-                )
-                if len(sortedCDS) > 1:
-                    try:
+            for i, x in enumerate(sortedCDS):
+                c_start = x[0] + 15
+                c_end = x[1] - 15
+                if c_start <= c_end:
+                    Output[v["contig"]].append(
+                        [
+                            v["contig"],
+                            "xnt2h",
+                            "CDSpart",
+                            c_start,
+                            c_end,
+                            ".",
+                            v["strand"],
+                            ".",
+                            f"src=XNT;grp={v['target']};pri=4",
+                        ]
+                    )
+                if i + 1 < len(sortedCDS):
+                    intron_start = x[1] + 1
+                    intron_end = sortedCDS[i + 1][0] - 1
+                    if intron_start <= intron_end:
                         Output[v["contig"]].append(
                             [
                                 v["contig"],
                                 "xnt2h",
                                 "intron",
-                                x[1] + 1,
-                                sortedCDS[i + 1][0] - 1,
+                                intron_start,
+                                intron_end,
                                 ".",
                                 v["strand"],
                                 ".",
                                 f"src=XNT;grp={v['target']};pri=4",
                             ]
                         )
-                    except IndexError:
-                        pass
         else:
             sortedCDS = sorted(v["loc"], key=lambda tup: tup[0], reverse=True)
-            for i, x in enumerate(sortedCDS):  # loop through tuples
-                Output[v["contig"]].append(
-                    [
-                        v["contig"],
-                        "xnt2h",
-                        "CDSpart",
-                        x[0] + 15,
-                        x[1] - 15,
-                        ".",
-                        v["strand"],
-                        ".",
-                        f"src=XNT;grp={v['target']};pri=4",
-                    ]
-                )
-                if len(sortedCDS) > 1:
-                    try:
+            for i, x in enumerate(sortedCDS):
+                c_start = x[0] + 15
+                c_end = x[1] - 15
+                if c_start <= c_end:
+                    Output[v["contig"]].append(
+                        [
+                            v["contig"],
+                            "xnt2h",
+                            "CDSpart",
+                            c_start,
+                            c_end,
+                            ".",
+                            v["strand"],
+                            ".",
+                            f"src=XNT;grp={v['target']};pri=4",
+                        ]
+                    )
+                if i + 1 < len(sortedCDS):
+                    intron_start = sortedCDS[i + 1][1] + 1
+                    intron_end = x[0] - 1
+                    if intron_start <= intron_end:
                         Output[v["contig"]].append(
                             [
                                 v["contig"],
                                 "xnt2h",
                                 "intron",
-                                sortedCDS[i + 1][1] + 1,
-                                x[0] - 1,
+                                intron_start,
+                                intron_end,
                                 ".",
                                 v["strand"],
                                 ".",
                                 f"src=XNT;grp={v['target']};pri=4",
                             ]
                         )
-                    except IndexError:
-                        pass
     return Output
 
 
@@ -2722,6 +2722,9 @@ def alignments2dict(input, Genes):
             if line.startswith("\n") or line.startswith("#"):
                 continue
             line = line.rstrip()
+            cols = line.split("\t")
+            if len(cols) < 9:
+                continue
             (
                 contig,
                 source,
@@ -2732,7 +2735,7 @@ def alignments2dict(input, Genes):
                 strand,
                 phase,
                 attributes,
-            ) = line.split("\t")
+            ) = cols[:9]
             start = int(start)
             end = int(end)
             ID, Target, Extra = (None,) * 3
@@ -2740,8 +2743,9 @@ def alignments2dict(input, Genes):
                 if x.startswith("ID="):
                     ID = x.replace("ID=", "")
                 elif x.startswith("Target="):
-                    Target, Extra = x.split(" ", 1)
-                    Target = Target.replace("Target=", "")
+                    parts = x.split(" ", 1)
+                    Target = parts[0].replace("Target=", "")
+                    Extra = parts[1] if len(parts) > 1 else ""
             if not ID:
                 continue
             if ID not in Genes:
@@ -2785,11 +2789,11 @@ def introns_from_exons(input):
     """
     introns = []
     if len(input) > 1:
-        for x, y in enumerate(input):
-            try:
-                introns.append((y[1] + 1, input[x + 1][0] - 1))
-            except IndexError:
-                pass
+        for x in range(len(input) - 1):
+            intron_start = input[x][1] + 1
+            intron_end = input[x + 1][0] - 1
+            if intron_start <= intron_end:
+                introns.append((intron_start, intron_end))
     return introns
 
 
@@ -2962,101 +2966,65 @@ def calculate_similarity(query, reference):
             - exon_prec (float): Exon level precision.
     """
 
-    def _length(listTup):
-        total_len = 0
-        for i in listTup:
-            segment_len = abs(i[0] - i[1])
-            total_len += segment_len
-        return total_len
+    def _normalize(intervals):
+        return sorted((min(a, b), max(a, b)) for a, b in intervals)
 
-    # check if identical
-    if query == reference:
+    def _merge(intervals):
+        if not intervals:
+            return []
+        merged = [list(intervals[0])]
+        for s, e in intervals[1:]:
+            if s <= merged[-1][1] + 1:
+                if e > merged[-1][1]:
+                    merged[-1][1] = e
+            else:
+                merged.append([s, e])
+        return [(s, e) for s, e in merged]
+
+    def _length(list_tup):
+        return sum(e - s + 1 for s, e in list_tup)
+
+    def _overlap_len(a_merged, b_merged):
+        i = 0
+        j = 0
+        total = 0
+        while i < len(a_merged) and j < len(b_merged):
+            lo = max(a_merged[i][0], b_merged[j][0])
+            hi = min(a_merged[i][1], b_merged[j][1])
+            if lo <= hi:
+                total += hi - lo + 1
+            if a_merged[i][1] < b_merged[j][1]:
+                i += 1
+            else:
+                j += 1
+        return total
+
+    norm_q = _normalize(query)
+    norm_r = _normalize(reference)
+    if norm_q == norm_r:
+        if not norm_r:
+            return 0.000, 1.00, 1.00, 1.00, 1.00
         return 0.000, 1.00, 1.00, 1.00, 1.00
-    # make sure sorted
-    rLen = _length(reference)
-    qLen = _length(query)
-    refInterlap = InterLap(reference)
-    query_exon_perf = []
-    ref_exon_perf = []
-    FPbases = 0
-    FNbases = 0
-    TPbases = 0
-    refSeen = []
-    refPerfect = []
-    for exon in query:
-        exon_perfect = False
-        if exon in refInterlap:  # exon overlaps at least partially with reference
-            hit = list(refInterlap.find(exon))
-            for h in hit:
-                refSeen.append(h)
-                # will return array of exon minus hit at each pos
-                diff = np.subtract(exon, h)
-                if diff[0] == 0 and diff[1] == 0:  # then exon is perfect match
-                    TPbases += abs(h[0] - h[1])
-                    exon_perfect = True
-                    refPerfect.append(h)
-                elif diff[0] <= 0 and diff[1] >= 0:  # then query exon covers ref exon
-                    cov = abs(h[0] - h[1])
-                    FPbases += abs(diff[0])
-                    FPbases += abs(diff[1])
-                    TPbases += cov
-                elif diff[0] <= 0 and diff[1] < 0:  # means query partial covers ref
-                    cov = abs(h[0] - exon[1])
-                    FPbases += abs(diff[0])
-                    FNbases += abs(diff[1])
-                    TPbases += cov
-                elif diff[0] > 0 and diff[1] >= 0:  # means query partial covers ref
-                    cov = abs(exon[0] - h[1])
-                    FPbases += abs(diff[1])
-                    FNbases += abs(diff[0])
-                    TPbases += cov
-                elif diff[0] > 0 and diff[1] < 1:
-                    cov = abs(exon[0] - exon[1])
-                    FNbases += abs(diff[1])
-                    FNbases += abs(diff[0])
-                    TPbases += cov
-        else:
-            FPbases += abs(exon[0] - exon[1])
-        query_exon_perf.append(exon_perfect)
-    # last thing is to double check reference for missed exons
-    for ex in refInterlap:
-        rex_perf = False
-        if ex not in refSeen:
-            FNbases += abs(ex[0] - ex[1])
-        if ex in refPerfect:
-            rex_perf = True
-        ref_exon_perf.append(rex_perf)
-    # calculate stats
-    nuc_sense = TPbases / (TPbases + FNbases)
-    nuc_prec = TPbases / (TPbases + FPbases)
-    # calculate exons stats
-    eTP = 0
-    eFP = 0
-    eFN = 0
-    for x in query_exon_perf:
-        if x:
-            eTP += 1
-        else:
-            eFP += 1
-    for y in ref_exon_perf:
-        if y:
-            eFN += 1
-    # calculate exon stats
-    try:
-        exon_sense = eTP / (eTP + eFN)
-    except ZeroDivisionError:
-        exon_sense = 0.00
-    try:
-        exon_prec = eTP / (eTP + eFP)
-    except ZeroDivisionError:
-        exon_prec = 0.00
-    # calc AED
-    SN = (rLen - FNbases) / rLen
-    SP = (qLen - FPbases) / qLen
-    try:
-        AED = 1 - ((SN + SP) / 2)
-    except ZeroDivisionError:
-        AED = 1.00
+    if not norm_q or not norm_r:
+        return 1.000, 0.00, 0.00, 0.00, 0.00
+
+    merged_q = _merge(norm_q)
+    merged_r = _merge(norm_r)
+    qLen = _length(merged_q)
+    rLen = _length(merged_r)
+    TPbases = _overlap_len(merged_q, merged_r)
+    nuc_sense = TPbases / rLen if rLen > 0 else 0.0
+    nuc_prec = TPbases / qLen if qLen > 0 else 0.0
+
+    qry_set = set(norm_q)
+    ref_set = set(norm_r)
+    eTP = len(qry_set & ref_set)
+    eFP = len(qry_set - ref_set)
+    eFN = len(ref_set - qry_set)
+    exon_sense = eTP / (eTP + eFN) if (eTP + eFN) > 0 else 0.0
+    exon_prec = eTP / (eTP + eFP) if (eTP + eFP) > 0 else 0.0
+
+    AED = 1.0 - ((nuc_sense + nuc_prec) / 2.0)
     return AED, nuc_sense, nuc_prec, exon_sense, exon_prec
 
 
@@ -3067,6 +3035,7 @@ def test_training(
     tool="glimmerhmm",
     aug_config_dir=".",
     log=sys.stderr.write,
+    cpus=1,
 ):
     """
     Test the model with training data that it has never seen before.
@@ -3080,153 +3049,143 @@ def test_training(
         tool (str, optional): The gene prediction tool to use. Options are "glimmerhmm", "snap", "augustus", or "genemark". Defaults to "glimmerhmm".
         aug_config_dir (str, optional): Path to the Augustus configuration directory. Defaults to ".".
         log (function, optional): Logger function for writing debug and error messages. Defaults to sys.stderr.write.
+        cpus (int, optional): Number of parallel worker threads for per-contig tools. Defaults to 1.
 
     Returns:
         dict: A dictionary containing the evaluation results, including AED, nucleotide sensitivity, nucleotide precision, exon sensitivity, exon precision, gene sensitivity, and gene precision.
     """
-    # goal here is to test the model with training data (its never seen before)
-    # now we want to test the training, first write the model test dna out
-    if not os.path.isdir(os.path.join(tmpdir, "test")):
-        os.makedirs(os.path.join(tmpdir, "test"))
+    if not test_models:
+        return {
+            "tool": tool,
+            "model": os.path.basename(train_data),
+            "n_test_genes": 0,
+            "ref_genes_found": 0,
+            "ref_genes_missed": 0,
+            "extra_query_genes": 0,
+            "average_aed": 1.0,
+            "nucleotide_sensitivity": 0.0,
+            "nucleotide_precision": 0.0,
+            "exon_sensitivity": 0.0,
+            "exon_precision": 0.0,
+            "gene_sensitivity": 0.0,
+            "gene_precision": 0.0,
+        }
+
+    test_dir = os.path.join(tmpdir, "test")
+    os.makedirs(test_dir, exist_ok=True)
     contigs = []
     for k, v in test_models.items():
-        dest = os.path.join(tmpdir, "test", f"{k}.fa")
+        dest = os.path.join(test_dir, f"{k}.fa")
         contigs.append(dest)
         if not os.path.isfile(dest):
             with open(dest, "w") as outfile:
                 outfile.write(f">{k}\n{softwrap(v['train_dna'])}\n")
 
-    # now run the test on the test contigs, note that contig is the gene model name
+    def _add_pred(preds_dict, contig_id, gene_id, start, end, strand):
+        s, e = (start, end) if start <= end else (end, start)
+        ctg_entry = preds_dict.setdefault(contig_id, {})
+        gene_entry = ctg_entry.setdefault(gene_id, {"coords": [], "strand": strand})
+        gene_entry["coords"].append((s, e))
+
+    def _write_combined_fasta():
+        combined = os.path.join(test_dir, "test_all.fa")
+        if not os.path.isfile(combined):
+            with open(combined, "w") as outfile:
+                for k, v in test_models.items():
+                    outfile.write(f">{k}\n{softwrap(v['train_dna'])}\n")
+        return combined
+
     preds = {}
-    for c in contigs:
-        if tool == "glimmerhmm":
-            cmd = [
-                which_path("glimmerhmm"),
-                os.path.abspath(c),
-                os.path.abspath(train_data),
-                "-g",
-                "-f",
-                "-n",
-                "1",
-            ]
+    if tool == "glimmerhmm":
+        glimmer_bin = which_path("glimmerhmm")
+        if not glimmer_bin:
+            raise FileNotFoundError("glimmerhmm executable not found in PATH")
+        train_abs = os.path.abspath(train_data)
+
+        def _run_glimmer_contig(c_path):
+            rows = []
+            cmd = [glimmer_bin, os.path.abspath(c_path), train_abs, "-g", "-f", "-n", "1"]
             with tempfile.TemporaryDirectory() as tmpdirname:
                 for line in execute(cmd, cwd=tmpdirname):
                     if line.count("\t") == 8:
                         cols = line.rstrip().split("\t")
                         if cols[2] == "CDS":
-                            start = int(cols[3])
-                            end = int(cols[4])
-                            strand = cols[6]
                             gID = None
                             for x in cols[8].split(";"):
                                 if x.startswith("Parent="):
-                                    gID = x.split("=")[-1]
+                                    gID = x.split("=", 1)[-1]
                             if gID:
-                                if cols[0] not in preds:
-                                    preds[cols[0]] = {
-                                        gID: {
-                                            "coords": [(start, end)],
-                                            "strand": strand,
-                                        }
-                                    }
-                                else:
-                                    if gID not in preds[cols[0]]:
-                                        preds[cols[0]][gID] = {
-                                            "coords": [(start, end)],
-                                            "strand": strand,
-                                        }
-                                    else:
-                                        preds[cols[0]][gID]["coords"].append(
-                                            (start, end)
-                                        )
-        elif tool == "snap":
-            cmd = ["snap", os.path.abspath(train_data), os.path.abspath(c)]
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                for line in execute(cmd, cwd=tmpdirname):
-                    line = line.strip()
-                    if line.startswith("#") or line.startswith("\n"):
-                        continue
-                    elif line.startswith(">"):
-                        contig = line[1:]
-                    else:
-                        (
-                            feature,
-                            start,
-                            end,
-                            strand,
-                            score,
-                            fiveo,
-                            threeo,
-                            phase,
-                            ID,
-                        ) = line.split("\t")
-                        start = int(start)
-                        end = int(end)
-                        # phase = "?"  # Unused variable
-                        if contig not in preds:
-                            preds[contig] = {
-                                ID: {
-                                    "coords": [(start, end)],
-                                    "strand": strand,
-                                }
-                            }
-                        else:
-                            if ID not in preds[contig]:
-                                preds[contig][ID] = {
-                                    "coords": [(start, end)],
-                                    "strand": strand,
-                                }
-                            else:
-                                preds[contig][ID]["coords"].append((start, end))
-        elif tool == "augustus":
-            cmd = [
-                "augustus",
-                f"--AUGUSTUS_CONFIG_PATH={os.path.abspath(aug_config_dir)}",
-                f"--species={train_data}",
-                "--gff3=on",
-                "--UTR=off",
-                "--stopCodonExcludedFromCDS=False",
-                f"--extrinsicCfgFile={os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources', 'extrinsic.E.XNT.RM.cfg')}",
-                os.path.abspath(c),
-            ]
-            with tempfile.TemporaryDirectory() as tmpdirname:
-                for line in execute(cmd, cwd=tmpdirname):
-                    if line.startswith("#"):
-                        continue
-                    if line.count("\t") == 8:
-                        cols = line.rstrip().split("\t")
-                        if cols[2] == "CDS":
-                            start = int(cols[3])
-                            end = int(cols[4])
-                            strand = cols[6]
-                            gID = None
-                            for x in cols[8].split(";"):
-                                if x.startswith("Parent="):
-                                    gID = x.split("=")[-1]
-                            if gID:
-                                if cols[0] not in preds:
-                                    preds[cols[0]] = {
-                                        gID: {
-                                            "coords": [(start, end)],
-                                            "strand": strand,
-                                        }
-                                    }
-                                else:
-                                    if gID not in preds[cols[0]]:
-                                        preds[cols[0]][gID] = {
-                                            "coords": [(start, end)],
-                                            "strand": strand,
-                                        }
-                                    else:
-                                        preds[cols[0]][gID]["coords"].append(
-                                            (start, end)
-                                        )
-        elif tool == "genemark":
-            # need to copy over the mod file as has to be in same directory
-            shutil.copyfile(
-                train_data, os.path.join(tmpdir, "test", os.path.basename(train_data))
-            )
-            g_out = os.path.join(tmpdir, "test", os.path.basename(c) + ".gtf")
+                                rows.append((cols[0], gID, int(cols[3]), int(cols[4]), cols[6]))
+            return rows
+
+        if cpus > 1 and len(contigs) > 1:
+            with ThreadPoolExecutor(max_workers=cpus) as ex:
+                for rows in ex.map(_run_glimmer_contig, contigs):
+                    for ctg, gID, s, e, st in rows:
+                        _add_pred(preds, ctg, gID, s, e, st)
+        else:
+            for c in contigs:
+                for ctg, gID, s, e, st in _run_glimmer_contig(c):
+                    _add_pred(preds, ctg, gID, s, e, st)
+
+    elif tool == "snap":
+        combined = _write_combined_fasta()
+        cmd = ["snap", os.path.abspath(train_data), os.path.abspath(combined)]
+        contig = None
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            for line in execute(cmd, cwd=tmpdirname):
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith(">"):
+                    contig = line[1:].split()[0]
+                    continue
+                parts = line.split("\t")
+                if len(parts) < 9 or contig is None:
+                    continue
+                start = int(parts[1])
+                end = int(parts[2])
+                strand = parts[3]
+                ID = parts[8]
+                _add_pred(preds, contig, ID, start, end, strand)
+
+    elif tool == "augustus":
+        combined = _write_combined_fasta()
+        cmd = [
+            "augustus",
+            f"--AUGUSTUS_CONFIG_PATH={os.path.abspath(aug_config_dir)}",
+            f"--species={train_data}",
+            "--gff3=on",
+            "--UTR=off",
+            "--stopCodonExcludedFromCDS=False",
+            f"--extrinsicCfgFile={os.path.join(os.path.dirname(os.path.abspath(__file__)), 'resources', 'extrinsic.E.XNT.RM.cfg')}",
+            os.path.abspath(combined),
+        ]
+        with tempfile.TemporaryDirectory() as tmpdirname:
+            for line in execute(cmd, cwd=tmpdirname):
+                if line.startswith("#"):
+                    continue
+                if line.count("\t") == 8:
+                    cols = line.rstrip().split("\t")
+                    if cols[2] == "CDS":
+                        gID = None
+                        for x in cols[8].split(";"):
+                            if x.startswith("Parent="):
+                                gID = x.split("=", 1)[-1]
+                        if gID:
+                            _add_pred(preds, cols[0], gID, int(cols[3]), int(cols[4]), cols[6])
+
+    elif tool == "genemark":
+        mod_name = os.path.basename(train_data)
+        mod_dst = os.path.join(test_dir, mod_name)
+        if os.path.abspath(train_data) != os.path.abspath(mod_dst):
+            shutil.copyfile(train_data, mod_dst)
+
+        def _run_gm_contig(c_path):
+            rows = []
+            c_base = os.path.basename(c_path)
+            g_out_name = c_base + ".gtf"
+            g_out = os.path.join(test_dir, g_out_name)
             cmd = [
                 "gmhmme3",
                 "-f",
@@ -3234,53 +3193,45 @@ def test_training(
                 "-k",
                 "0.03",
                 "-m",
-                os.path.basename(train_data),
+                mod_name,
                 "-o",
-                os.path.basename(c) + ".gtf",
-                os.path.basename(c),
+                g_out_name,
+                c_base,
             ]
             runSubprocess(
                 cmd,
                 log,
-                cwd=os.path.join(tmpdir, "test"),
+                cwd=test_dir,
                 output_filter=_genemark_output_filter,
             )
             if checkfile(g_out):
                 with open(g_out) as infile:
                     for line in infile:
-                        if line.startswith(("#", "\n")):
+                        if not line.strip() or line.startswith("#"):
                             continue
                         if line.count("\t") == 8:
                             cols = line.rstrip().split("\t")
                             if cols[2] == "CDS":
-                                start = int(cols[3])
-                                end = int(cols[4])
-                                strand = cols[6]
                                 gID = None
                                 for x in cols[8].split(";"):
                                     x = x.strip()
                                     if x.startswith("gene_id"):
                                         gID = x.split()[-1].replace('"', "")
                                 if gID:
-                                    if cols[0] not in preds:
-                                        preds[cols[0]] = {
-                                            gID: {
-                                                "coords": [(start, end)],
-                                                "strand": strand,
-                                            }
-                                        }
-                                    else:
-                                        if gID not in preds[cols[0]]:
-                                            preds[cols[0]][gID] = {
-                                                "coords": [(start, end)],
-                                                "strand": strand,
-                                            }
-                                        else:
-                                            preds[cols[0]][gID]["coords"].append(
-                                                (start, end)
-                                            )
+                                    rows.append((cols[0], gID, int(cols[3]), int(cols[4]), cols[6]))
+            return rows
 
-    # preds is keyed by gene name, and the value is keyed by gene model name, and the value is a dict of coords and strand
+        if cpus > 1 and len(contigs) > 1:
+            with ThreadPoolExecutor(max_workers=cpus) as ex:
+                for rows in ex.map(_run_gm_contig, contigs):
+                    for ctg, gID, s, e, st in rows:
+                        _add_pred(preds, ctg, gID, s, e, st)
+        else:
+            for c in contigs:
+                for ctg, gID, s, e, st in _run_gm_contig(c):
+                    _add_pred(preds, ctg, gID, s, e, st)
+
+    # preds is keyed by gene name -> predicted gene id -> {coords, strand}
     data = {
         "aed": [],
         "nucleotide_sensitivity": [],
@@ -3289,21 +3240,19 @@ def test_training(
         "exon_precision": [],
         "rogue": [],
     }
+    total_predicted_models = 0
     for k, v in preds.items():
+        if k not in test_models:
+            continue
+        total_predicted_models += len(v)
         expected_coords = test_models[k]["train_coords"]
         expected_strand = test_models[k]["strand"]
-        if len(v) == 1:  # only 1 model predicted
-            gID = list(v.keys())[0]
+        if len(v) == 1:
+            gID = next(iter(v))
             if v[gID]["strand"] != expected_strand:
                 data["rogue"].append(gID)
                 continue
-            (
-                aed,
-                nucl_sens,
-                nucl_precise,
-                exon_sens,
-                exon_precise,
-            ) = calculate_similarity(
+            aed, nucl_sens, nucl_precise, exon_sens, exon_precise = calculate_similarity(
                 sorted(v[gID]["coords"], key=lambda x: x[0]),
                 sorted(expected_coords, key=lambda x: x[0]),
             )
@@ -3312,21 +3261,15 @@ def test_training(
             data["nucleotide_precision"].append(nucl_precise)
             data["exon_sensitivity"].append(exon_sens)
             data["exon_precision"].append(exon_precise)
-        else:  # means more than 1 model, so now need to pick the best one
-            best_aed = 1.00
+        else:
+            best_aed = 1.01
             best_model = None
             best_data = {}
             for m, cds in v.items():
                 if cds["strand"] != expected_strand:
                     data["rogue"].append(m)
                     continue
-                (
-                    aed,
-                    nucl_sens,
-                    nucl_precise,
-                    exon_sens,
-                    exon_precise,
-                ) = calculate_similarity(
+                aed, nucl_sens, nucl_precise, exon_sens, exon_precise = calculate_similarity(
                     sorted(cds["coords"], key=lambda x: x[0]),
                     sorted(expected_coords, key=lambda x: x[0]),
                 )
@@ -3344,34 +3287,29 @@ def test_training(
                     data["nucleotide_precision"].append(z[2])
                     data["exon_sensitivity"].append(z[3])
                     data["exon_precision"].append(z[4])
-    # calculate gene level metrics
-    gTP = len([x for x in data["aed"] if x == 0.00])
-    gFN = len([x for x in list(test_models.keys()) if x not in preds])
-    gFP = len(data["rogue"])
-    try:
-        gene_sens = gTP / (gTP + gFN)
-    except ZeroDivisionError:
-        gene_sens = 0.00
-    try:
-        gene_prec = gTP / (gTP + gFP)
-    except ZeroDivisionError:
-        gene_prec = 0.00
-    # tidy up results in a dictionary
+
+    # Gene-level metrics: exact matches are TP; all non-exact ref genes are FN;
+    # all non-exact predicted models are FP.
+    gTP = sum(1 for x in data["aed"] if x == 0.00)
+    gFN = len(test_models) - gTP
+    gFP = max(0, total_predicted_models - gTP)
+    gene_sens = gTP / (gTP + gFN) if (gTP + gFN) > 0 else 0.0
+    gene_prec = gTP / (gTP + gFP) if (gTP + gFP) > 0 else 0.0
+    ref_missed = sum(1 for k in test_models if k not in preds)
+
+    n_scored = len(data["aed"])
     result = {
         "tool": tool,
         "model": os.path.basename(train_data),
-        "n_test_genes": len(preds) + gFN,
-        "ref_genes_found": len(preds),
-        "ref_genes_missed": gFN,
+        "n_test_genes": len(test_models),
+        "ref_genes_found": len(test_models) - ref_missed,
+        "ref_genes_missed": ref_missed,
         "extra_query_genes": len(data["rogue"]),
-        "average_aed": sum(data["aed"]) / len(data["aed"]),
-        "nucleotide_sensitivity": sum(data["nucleotide_sensitivity"])
-        / len(data["nucleotide_sensitivity"]),
-        "nucleotide_precision": sum(data["nucleotide_precision"])
-        / len(data["nucleotide_precision"]),
-        "exon_sensitivity": sum(data["exon_sensitivity"])
-        / len(data["exon_sensitivity"]),
-        "exon_precision": sum(data["exon_precision"]) / len(data["exon_precision"]),
+        "average_aed": sum(data["aed"]) / n_scored if n_scored > 0 else 1.0,
+        "nucleotide_sensitivity": sum(data["nucleotide_sensitivity"]) / n_scored if n_scored > 0 else 0.0,
+        "nucleotide_precision": sum(data["nucleotide_precision"]) / n_scored if n_scored > 0 else 0.0,
+        "exon_sensitivity": sum(data["exon_sensitivity"]) / n_scored if n_scored > 0 else 0.0,
+        "exon_precision": sum(data["exon_precision"]) / n_scored if n_scored > 0 else 0.0,
         "gene_sensitivity": gene_sens,
         "gene_precision": gene_prec,
     }

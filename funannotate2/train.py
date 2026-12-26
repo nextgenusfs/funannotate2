@@ -16,8 +16,7 @@ from gfftk.gff import dict2gff3, gff2dict
 from natsort import natsorted
 
 from .abinitio import train_augustus, train_genemark, train_glimmerhmm, train_snap
-from .config import env
-from .fastx import analyzeAssemblySimple, simplify_headers
+from .fastx import analyzeAssemblySimple, filter_contigs_by_length, simplify_headers
 from .interlap import InterLap
 from .log import finishLogging, startLogging, system_info
 from .utilities import (
@@ -65,11 +64,12 @@ def train(args):
     # load genome and do some QC checks
     # for downstream processing lets output the original genome to train_results
     original_genome = os.path.join(res_dir, os.path.basename(args.fasta))
-    shutil.copyfile(args.fasta, original_genome)
-    # set max header high as going to simplify below if no other issues
+    if os.path.abspath(args.fasta) != os.path.abspath(original_genome):
+        shutil.copyfile(args.fasta, original_genome)
+    # run QC checks on the local copy (safe when input path is read-only)
     logger.info("Loading genome assembly and running QC checks")
     stats, bad_names, nuc_errors = analyzeAssemblySimple(
-        args.fasta, header_max=args.header_length
+        original_genome, header_max=args.header_length
     )
     if len(bad_names) > 0:
         bad_string = ", ".join(bad_names)
@@ -78,26 +78,18 @@ def train(args):
         )
         raise SystemExit(1)
     if len(nuc_errors) > 0:
-        bad_string = ""
-        for x in nuc_errors:
-            bad_string += f"{x[0]}: {x[1]}, "
+        bad_string = ", ".join(f"{x[0]}: {x[1]}" for x in nuc_errors)
         logger.critical(
             f"{len(nuc_errors)} contigs contain non-IUPAC characters\n{bad_string}"
         )
         raise SystemExit(1)
     logger.info(f"Genome stats:\n{json.dumps(stats, indent=2)}")
 
-    # to circumvent any downstream issues, rename headers
-    GenomeFasta = os.path.join(misc_dir, "genome.fasta")
-    contigHeaderMap = simplify_headers(args.fasta, GenomeFasta, base="contig_")
-
-    # create filtered genome for training (remove short contigs)
+    # create filtered genome for training (remove short contigs and simplify headers)
     TrainingGenomeFasta = os.path.join(misc_dir, "genome.training.fasta")
-    from .fastx import filter_contigs_by_length
-
     training_header_map, kept_count, filtered_count, kept_length, filtered_length = (
         filter_contigs_by_length(
-            args.fasta,
+            original_genome,
             TrainingGenomeFasta,
             min_length=args.min_contig_length,
             base="contig_",
@@ -189,53 +181,43 @@ def train(args):
             else:
                 logger.info(f"Existing BUSCO results found: {args.training_set}")
         else:
-            # however, first we need to change the contig names to the temporary ones
+            # Map user training set contigs directly via training_header_map so
+            # short-contig filtering never shifts contig_N assignments.
             train_temp = os.path.join(misc_dir, "training-set.temp.gff3")
-            # need to invert contigHeaderMap
-            gffRenameMap = {v: k for k, v in contigHeaderMap.items()}
-            rename_gff_contigs(args.training_set, train_temp, gffRenameMap)
+            gff_rename_map = {v: k for k, v in training_header_map.items()}
+            skipped_lines = 0
+            with open(args.training_set, "r") as infile, open(train_temp, "w") as outfile:
+                for line in infile:
+                    if line.startswith("##FASTA"):
+                        break
+                    if line.startswith("#") or not line.strip():
+                        outfile.write(line)
+                        continue
+                    cols = line.split("\t")
+                    if len(cols) >= 9 and cols[0] in gff_rename_map:
+                        cols[0] = gff_rename_map[cols[0]]
+                        outfile.write("\t".join(cols))
+                    else:
+                        skipped_lines += 1
+            if skipped_lines > 0:
+                logger.info(
+                    f"Excluded {skipped_lines} training GFF3 feature lines on filtered contigs (< {args.min_contig_length:,} bp)"
+                )
             args.training_set = train_temp
 
-        # load  GFF3 training set, load with gfftk
-        # Note: We load with the full genome first, then filter to training genome contigs
+        # load GFF3 training set against the filtered training genome
         raw_train_set = gff2dict(args.training_set, TrainingGenomeFasta)
         # user might pass in a training set that has other models, we only want protein coding, so filter
         train_set = {
             k: v
             for k, v in raw_train_set.items()
-            if "mRNA" in v["type"] and len(v["CDS"][0]) > 0
+            if "mRNA" in v.get("type", ()) and v.get("CDS") and len(v["CDS"][0]) > 0
         }
         logger.info(
             f"Training set [{args.training_set}] loaded with {len(train_set)} gene models"
         )
 
-        # Filter training set to only include models on contigs that passed length filter
-        # After rename_gff_contigs, the contig names in the GFF3 are simplified (contig_1, contig_2, etc.)
-        # We need to find which simplified names correspond to contigs that passed the length filter
-
-        # Get the original contig names that passed the filter
-        original_contigs_kept = set(training_header_map.values())
-
-        # Find the corresponding simplified names from the full contigHeaderMap
-        simplified_contigs_kept = set()
-        for simplified, original in contigHeaderMap.items():
-            if original in original_contigs_kept:
-                simplified_contigs_kept.add(simplified)
-
-        filtered_train_set = {
-            k: v
-            for k, v in train_set.items()
-            if v.get("contig") in simplified_contigs_kept
-        }
-
-        filtered_out_count = len(train_set) - len(filtered_train_set)
-        if filtered_out_count > 0:
-            logger.info(
-                f"Filtered out {filtered_out_count} training models on short contigs "
-                f"(< {args.min_contig_length:,} bp), keeping {len(filtered_train_set)} models"
-            )
-
-        if len(filtered_train_set) == 0:
+        if len(train_set) == 0:
             logger.critical(
                 "No gene models found in training set after contig length filtering"
             )
@@ -243,7 +225,7 @@ def train(args):
 
         # now filter training set using the filtered genome
         models4training = selectTrainingModels(
-            TrainingGenomeFasta, filtered_train_set, tmpdir=misc_dir
+            TrainingGenomeFasta, train_set, tmpdir=misc_dir, log=logger
         )
         dict2gff3(models4training, filt_train_models)
     else:
@@ -252,11 +234,15 @@ def train(args):
 
     # split into test/train sets with size limits to prevent memory issues
     total_models = len(models4training)
-    max_train_models = (
-        args.max_train_models
-    )  # User-configurable maximum training models
-    max_test_models = 200  # Maximum test models
-    max_total_models = max_train_models + max_test_models  # Maximum total models
+    if total_models < 2:
+        logger.critical(
+            f"Need at least 2 valid training models to split into train/test sets (got {total_models})"
+        )
+        raise SystemExit(1)
+
+    max_train_models = args.max_train_models
+    max_test_models = 200
+    max_total_models = max_train_models + max_test_models
 
     # If we have too many models, subsample the best ones (already ranked by selectTrainingModels)
     if total_models > max_total_models:
@@ -264,38 +250,28 @@ def train(args):
             f"Large training set detected ({total_models:,} models). "
             f"Subsampling to {max_total_models:,} for speed and memory considerations."
         )
-        # Take the first max_total_models (best ranked) from the OrderedDict
         subsampled_keys = list(models4training.keys())[:max_total_models]
         models4training = {k: models4training[k] for k in subsampled_keys}
         total_models = len(models4training)
 
-    # Calculate test set size (20% but capped)
-    n_test = min(int(total_models * 0.20), max_test_models)
-    n_train = total_models - n_test
-
-    # If training set is still too large, further limit it
-    if n_train > max_train_models:
-        n_test = min(max_test_models, total_models - max_train_models)
-        n_train = max_train_models
+    # Reserve at least 1 test model (20% capped at max_test_models) without inflating n_test
+    n_test = max(1, min(int(total_models * 0.20), max_test_models))
+    n_train = min(total_models - n_test, max_train_models)
+    if n_train < total_models - n_test:
         logger.info(
-            f"Training set size limited to {n_train:,} models (from {total_models:,}) based on --max-train-models={max_train_models:,}."
+            f"Training set size limited to {n_train:,} models (from {total_models - n_test:,}) based on --max-train-models={max_train_models:,}."
         )
 
     logger.info(
         f"{total_models:,} gene models selected for training, now splitting into test [n={n_test}] and train [n={n_train}]"
     )
 
-    # Select test models randomly from all available models
     test_model_keys = random.sample(list(models4training.keys()), n_test)
-
-    # For training models, take the best remaining models (excluding test models)
-    # Since models4training is already ranked, we take from the beginning
+    test_model_keys_set = set(test_model_keys)
     available_train_keys = [
-        x for x in models4training.keys() if x not in test_model_keys
+        x for x in models4training.keys() if x not in test_model_keys_set
     ]
-    train_model_keys = available_train_keys[
-        :n_train
-    ]  # Take only the first n_train models
+    train_model_keys = available_train_keys[:n_train]
 
     test_models = {k: models4training[k] for k in test_model_keys}
     train_models = {k: models4training[k] for k in train_model_keys}
@@ -311,7 +287,7 @@ def train(args):
         folder=misc_dir,
         log=logger,
         cpus=args.cpus,
-        optimize=False,
+        optimize=getattr(args, "optimize_augustus", False),
     )
     augustus_train["training_set"] = filt_train_models_final
 
@@ -331,6 +307,7 @@ def train(args):
         folder=misc_dir,
         log=logger,
         asm_size=stats["size"],
+        cpus=args.cpus,
     )
     glimm_train["training_set"] = filt_train_models_final
 
@@ -355,11 +332,18 @@ def train(args):
             fungus=fungus_flag,
             cpus=args.cpus,
             log=logger,
-            training_mode=args.genemark_mode,  # User-configurable training mode
-            max_training_length=50000000,  # 50 Mb limit for additional genomic context
+            training_mode=args.genemark_mode,
+            max_training_length=50000000,
         )
-        genemark_train["training_set"] = "self training"
-        train_data["genemark"] = genemark_train
+        if genemark_train.get("location"):
+            genemark_train["training_set"] = (
+                "self training"
+                if args.genemark_mode == "unsupervised"
+                else filt_train_models_final
+            )
+            train_data["genemark"] = genemark_train
+        else:
+            logger.warning("GeneMark training did not produce a valid model; skipping.")
     else:
         logger.info(
             f"GeneMark-ES not installed, skipping training: gmes_petap.pl in PATH={which_path('gmes_petap.pl')}; gmhmme3 in PATH={which_path('gmhmme3')}"
@@ -449,50 +433,18 @@ def run_buscolite(
             summary_writer(d, m, [], cfg, outfile, mode=mode)
 
 
-def getTrainResults(infile):
-    """
-    Parse training results from the input file and extract specific metrics.
-
-    This function reads a file containing training results and extracts specific values
-    from lines starting with "nucleotide level", "exon level", and "gene level". It returns
-    these values as a tuple of floats.
-
-    Parameters:
-    - infile (str): Path to the input file containing training results.
-
-    Returns:
-    - tuple: A tuple containing the extracted float values:
-      - Nucleotide level value at index 1
-      - Nucleotide level value at index 2
-      - Exon level value at index 6
-      - Exon level value at index 7
-      - Gene level value at index 6
-      - Gene level value at index 7
-    """
-    with open(infile, "r") as train:
-        for line in train:
-            try:
-                line = line.decode("utf-8")
-            except AttributeError:
-                pass
-            line = line.rstrip()
-            if line.startswith("nucleotide level"):
-                line = line.replace(" ", "")
-                values1 = line.split("|")  # get [1] and [2]
-            if line.startswith("exon level"):
-                line = line.replace(" ", "")  # get [6] and [7]
-                values2 = line.split("|")
-            if line.startswith("gene level"):
-                line = line.replace(" ", "")
-                values3 = line.split("|")  # get [6] and [7]
-        return (
-            float(values1[1]),
-            float(values1[2]),
-            float(values2[6]),
-            float(values2[7]),
-            float(values3[6]),
-            float(values3[7]),
-        )
+def _extract_flanked_model(fa, v, flank_length):
+    """Extract genomic sequence +/- flank_length around a model's CDS and shifted CDS coords."""
+    cds_sorted = sorted(v["CDS"][0], key=lambda x: x[0])
+    cstart = max(0, cds_sorted[0][0] - flank_length)
+    cend = min(len(fa[v["contig"]]), cds_sorted[-1][1] + flank_length)
+    gSeq = fa[v["contig"]][cstart:cend]
+    assert (cend - cstart) == len(gSeq)
+    cdsCoords = [(x[0] - cstart, x[1] - cstart) for x in v["CDS"][0]]
+    cdsStart = min(min(x) for x in cdsCoords)
+    cdsEnd = max(max(x) for x in cdsCoords)
+    assert (len(gSeq) - (cdsEnd - cdsStart)) <= 2 * flank_length
+    return gSeq, cdsCoords
 
 
 def count_multi_CDS_genes(indict):
@@ -520,7 +472,7 @@ def count_multi_CDS_genes(indict):
 
 
 def selectTrainingModels(
-    genome, train_dict, tmpdir="/tmp", flank_length=1000, mult_cds_threshold=0.65
+    genome, train_dict, tmpdir="/tmp", flank_length=1000, mult_cds_threshold=0.65, log=None
 ):
     """
     Filter and sort gene models from a GFF3 file based on completeness, non-overlapping nature, and number of exons.
@@ -547,63 +499,47 @@ def selectTrainingModels(
     def _sortDict(d):
         return (d[1]["contig"], d[1]["location"][0])
 
-    # setup interlap object
-    gene_inter = defaultdict(InterLap)
+    active_log = log or globals().get("logger") or logging.getLogger(__name__)
 
-    # add to InterLap output proteins
+    # check number of multi-cds genes
+    countGenes, countGenesCDS = count_multi_CDS_genes(train_dict)
+    if countGenes == 0:
+        return {}
+    active_log.debug(f"{countGenes} training set genes; {countGenesCDS} have multi-CDS")
+
+    # calculate ratio of multi-CDS genes
+    multiCDSratio = countGenesCDS / countGenes
+    multiCDScheck = multiCDSratio >= mult_cds_threshold
+    if multiCDScheck:
+        active_log.debug(
+            f"multi-CDS ratio is high ({multiCDSratio:.2f}), filtering out single-CDS genes for training"
+        )
+
     proteins = os.path.join(tmpdir, "training-set.proteins.fa")
     augdmnddb = os.path.join(tmpdir, "training-set.dmnd")
     augblastout = os.path.join(tmpdir, "training-set.self.blast.txt")
 
-    # check number of multi-cds genes
-    countGenes, countGenesCDS = count_multi_CDS_genes(train_dict)
-    logger.debug(f"{countGenes} training set genes; {countGenesCDS} have multi-CDS")
-
-    # calculate ratio of multi-CDS genes
-    multiCDSratio = countGenesCDS / countGenes
-    multiCDScheck = False
-    if multiCDSratio >= mult_cds_threshold:
-        multiCDScheck = True
-        logger.debug(
-            f"multi-CDS ratio is high ({multiCDSratio:.2f}), filtering out single-CDS genes for training"
-        )
-
+    candidates = {}
+    exon_counts = {}
     with open(proteins, "w") as protout:
         for k, v in natsorted(list(train_dict.items())):
-            # ensure that gene model is complete
-            if v["protein"][0].startswith("M") and v["protein"][0].endswith("*"):
-                if multiCDScheck:
-                    if len(v["CDS"][0]) > 1:
-                        # add to interlap object and write protein out
-                        gene_inter[v["contig"]].add(
-                            (
-                                v["location"][0],
-                                v["location"][1],
-                                v["strand"],
-                                k,
-                                len(v["CDS"][0]),
-                            )
-                        )
-                        protout.write(
-                            f">{k}___{len(v['CDS'][0])}\n{softwrap(v['protein'][0])}\n"
-                        )
-                else:
-                    gene_inter[v["contig"]].add(
-                        (
-                            v["location"][0],
-                            v["location"][1],
-                            v["strand"],
-                            k,
-                            len(v["CDS"][0]),
-                        )
-                    )
-                    protout.write(
-                        f">{k}___{len(v['CDS'][0])}\n{softwrap(v['protein'][0])}\n"
-                    )
+            prot = v.get("protein", [""])[0] if v.get("protein") else ""
+            cds = v.get("CDS", [[]])[0] if v.get("CDS") else []
+            if not (prot and prot.startswith("M") and prot.endswith("*") and cds):
+                continue
+            if multiCDScheck and len(cds) <= 1:
+                continue
+            candidates[k] = v
+            exon_counts[k] = len(cds)
+            protout.write(f">{k}\n{softwrap(prot)}\n")
+
+    if not candidates:
+        active_log.warning("0 models passed completeness/multi-CDS filters for training")
+        return {}
 
     # make sure gene models are unique, so do pairwise diamond search @ 80% identity
     cmd = ["diamond", "makedb", "--in", proteins, "--db", augdmnddb]
-    runSubprocess(cmd, logger, only_failed=True)
+    runSubprocess(cmd, active_log, only_failed=True)
     cmd = [
         "diamond",
         "blastp",
@@ -627,81 +563,66 @@ def selectTrainingModels(
         "80",
         "--no-self-hits",
     ]
-    runSubprocess(cmd, logger, only_failed=True)
+    runSubprocess(cmd, active_log, only_failed=True)
+
     blast_results = []
     with open(augblastout, "r") as blast:
         for line in blast:
-            line = line.rstrip()
-            line = line.replace("___", "\t")
-            blast_results.append(line.split("\t"))
-    sortedBlast = natsorted(blast_results, key=lambda x: int(x[1]), reverse=True)
-    blastignore = []
-    for hit in sortedBlast:
-        if hit[0] in blastignore or hit[2] in blastignore:
+            parts = line.rstrip("\r\n").split("\t")
+            if len(parts) < 2:
+                continue
+            qid, sid = parts[0], parts[1]
+            if qid not in exon_counts or sid not in exon_counts:
+                continue
+            blast_results.append((qid, exon_counts[qid], sid, exon_counts[sid]))
+
+    sortedBlast = natsorted(blast_results, key=lambda x: x[1], reverse=True)
+    blastignore = set()
+    for qid, q_exons, sid, s_exons in sortedBlast:
+        if qid in blastignore or sid in blastignore:
             continue
-        if int(hit[1]) >= int(hit[3]):
-            if hit[2] not in blastignore:
-                blastignore.append(hit[2])
+        if q_exons >= s_exons:
+            blastignore.add(sid)
         else:
-            if hit[0] not in blastignore:
-                blastignore.append(hit[0])
-    logger.debug("{:,} models fail blast identity threshold".format(len(blastignore)))
+            blastignore.add(qid)
+    active_log.debug("{:,} models fail blast identity threshold".format(len(blastignore)))
 
+    # Greedy non-overlapping selection: prefer higher exon counts in each overlap cluster
+    accepted_inter = defaultdict(InterLap)
     GenesPass = {}
-    for k, v in natsorted(list(train_dict.items())):
-        if k not in blastignore and k not in GenesPass:
-            loc = sorted([v["location"][0], v["location"][1]])
-            if loc in gene_inter[v["contig"]]:
-                hits = list(gene_inter[v["contig"]].find(loc))
-                sortedHits = sorted(hits, key=lambda x: int(x[4]), reverse=True)
-                validHits = []
-                for y in sortedHits:
-                    if y[3] not in blastignore and y[3] != k:
-                        validHits.append(y)
-                if len(validHits) > 0:
-                    if validHits[0][3] not in GenesPass:
-                        GenesPass[validHits[0][3]] = train_dict.get(validHits[0][3])
-                else:
-                    GenesPass[k] = v
+    surviving = [
+        (k, v) for k, v in candidates.items() if k not in blastignore
+    ]
+    surviving.sort(key=lambda item: (-len(item[1]["CDS"][0]), item[0]))
+    for k, v in surviving:
+        loc = sorted((v["location"][0], v["location"][1]))
+        if loc in accepted_inter[v["contig"]]:
+            continue
+        GenesPass[k] = v
+        accepted_inter[v["contig"]].add((loc[0], loc[1]))
 
-    # now sort dictionary number of exons if multiCDScheck else just location
+    # Sort final selected models: by exon count descending if multiCDScheck, else by location
     if multiCDScheck:
         sGenes = sorted(iter(GenesPass.items()), key=_sortDictCDS, reverse=True)
     else:
         sGenes = sorted(iter(GenesPass.items()), key=_sortDict)
     sortedGenes = OrderedDict(sGenes)
-    logger.info(
+    active_log.info(
         "{:,} of {:,} models pass training parameters".format(
             len(sortedGenes), len(train_dict)
         )
     )
-    # normalize the names, but also write each gene +/- 1 kb to file
+    # Normalize names and preserve ranking order (do NOT re-sort alphabetically!)
     fa = fasta2dict(genome)
-    final = {}
-    for i, (k, v) in enumerate(natsorted(list(sortedGenes.items()))):
+    final = OrderedDict()
+    for i, (k, v) in enumerate(sortedGenes.items()):
         gene_name = "g_" + str(i + 1)
         v["ids"] = [gene_name + "-T1"]
+        gSeq, cdsCoords = _extract_flanked_model(fa, v, flank_length)
+        v["train_dna"] = gSeq
+        v["train_coords"] = cdsCoords
         final[gene_name] = v
-        cstart = min(sorted(v["CDS"][0], key=lambda x: x[0])[0]) - flank_length
-        if cstart < 0:
-            cstart = 0
-        cend = max(sorted(v["CDS"][0], key=lambda x: x[0])[-1]) + flank_length
-        if cend > len(fa[v["contig"]]):
-            cend = len(fa[v["contig"]])
-        gSeq = fa[v["contig"]][cstart:cend]
-        assert (cend - cstart) == len(gSeq)
-        cdsCoords = [(x[0] - cstart, x[1] - cstart) for x in v["CDS"][0]]
-        if v["strand"] == "+":
-            cdsStart = min(cdsCoords[0])
-            cdsEnd = max(cdsCoords[-1])
-        else:
-            cdsStart = min(cdsCoords[-1])
-            cdsEnd = max(cdsCoords[0])
-        assert (len(gSeq) - (cdsEnd - cdsStart)) <= 2000
-        final[gene_name]["train_dna"] = gSeq
-        final[gene_name]["train_coords"] = cdsCoords
 
-    # return
     return final
 
 
@@ -722,34 +643,16 @@ def trainmodels2dict(genome, models, flank_length=1000):
     Returns:
     - dict: A dictionary containing modified gene models with flanking sequences and coordinates.
     """
-    # existing models parse and return the modified dictionary
     fa = fasta2dict(genome)
     Genes = gff2dict(models, genome)
     final = {}
     for k, v in Genes.items():
         if v["pseudo"] is True or "ncRNA" in v["type"]:
             continue
-        try:
-            cstart = min(sorted(v["CDS"][0], key=lambda x: x[0])[0]) - flank_length
-        except IndexError:
-            print(v)
-            raise SystemExit(1)
-        if cstart < 0:
-            cstart = 0
-        cend = max(sorted(v["CDS"][0], key=lambda x: x[0])[-1]) + flank_length
-        if cend > len(fa[v["contig"]]):
-            cend = len(fa[v["contig"]])
-        gSeq = fa[v["contig"]][cstart:cend]
-        assert (cend - cstart) == len(gSeq)
-        cdsCoords = [(x[0] - cstart, x[1] - cstart) for x in v["CDS"][0]]
-        if v["strand"] == "+":
-            cdsStart = min(cdsCoords[0])
-            cdsEnd = max(cdsCoords[-1])
-        else:
-            cdsStart = min(cdsCoords[-1])
-            cdsEnd = max(cdsCoords[0])
-        assert (len(gSeq) - (cdsEnd - cdsStart)) <= 2000
+        if not v.get("CDS") or not v["CDS"][0]:
+            continue
+        gSeq, cdsCoords = _extract_flanked_model(fa, v, flank_length)
+        v["train_dna"] = gSeq
+        v["train_coords"] = cdsCoords
         final[k] = v
-        final[k]["train_dna"] = gSeq
-        final[k]["train_coords"] = cdsCoords
     return final
