@@ -2,12 +2,14 @@ name: Tests
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   pull_request:
-    branches: [ main, master ]
-  workflow_dispatch:  # Allows manual triggering
+    branches: [main, master]
+  workflow_dispatch:
 
-# Limit concurrent runs of this workflow
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -17,110 +19,148 @@ jobs:
     name: Version consistency check
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-    - name: Check pyproject.toml, CITATION.cff, and pixi.lock agree on version
-      run: |
-        set -euo pipefail
+      - name: Check version metadata consistency
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+          import tomllib
 
-        PYPROJECT_VERSION=$(grep -E '^[[:space:]]*version[[:space:]]*=' pyproject.toml \
-          | head -1 \
-          | sed -E 's/.*version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')
-        if [ -z "$PYPROJECT_VERSION" ]; then
-          echo "::error file=pyproject.toml::Could not extract version"
-          exit 1
-        fi
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text())
+          pkg_name = pyproject["project"]["name"]
+          pkg_norm = re.sub(r"[-_.]+", "-", pkg_name).lower()
+          version = pyproject["project"]["version"]
+          print(f"pyproject.toml: {version}")
 
-        CFF_VERSION=$(grep -E '^version: ' CITATION.cff | head -1 | sed -E 's/^version: //')
-        LOCK_VERSION=$(awk '
-          /^  name: funannotate2$/ { found = 1; next }
-          found && /^  version:/    { print $2; exit }
-        ' pixi.lock)
+          failed = False
 
-        printf 'pyproject.toml: %s\nCITATION.cff:   %s\npixi.lock:      %s\n' \
-          "$PYPROJECT_VERSION" "$CFF_VERSION" "$LOCK_VERSION"
+          cff_path = pathlib.Path("CITATION.cff")
+          if cff_path.exists():
+              match = re.search(
+                  r"^version:\s*['\"]?([^'\"\n]+?)['\"]?\s*$",
+                  cff_path.read_text(),
+                  re.MULTILINE,
+              )
+              cff_ver = match.group(1) if match else ""
+              print(f"CITATION.cff:   {cff_ver or '<missing>'}")
+              if cff_ver != version:
+                  print(
+                      f"::error file=CITATION.cff::CITATION.cff version ({cff_ver}) "
+                      f"does not match pyproject.toml ({version})."
+                  )
+                  failed = True
 
-        status=0
-        if [ "$PYPROJECT_VERSION" != "$CFF_VERSION" ]; then
-          echo "::error file=CITATION.cff::CITATION.cff version ($CFF_VERSION) does not match pyproject.toml ($PYPROJECT_VERSION). Update CITATION.cff (the .githooks/pre-commit hook will do this automatically when pyproject.toml changes)."
-          status=1
-        fi
-        if [ "$PYPROJECT_VERSION" != "$LOCK_VERSION" ]; then
-          echo "::error file=pixi.lock::pixi.lock pins funannotate2 ($LOCK_VERSION) but pyproject.toml is $PYPROJECT_VERSION. Run 'pixi install' locally and commit the refreshed pixi.lock; otherwise the Docker build will fail on 'pixi install --locked'."
-          status=1
-        fi
-        exit $status
+          cargo_path = pathlib.Path("Cargo.toml")
+          if cargo_path.exists():
+              cargo_ver = tomllib.loads(cargo_path.read_text())["package"]["version"]
+              print(f"Cargo.toml:     {cargo_ver}")
+              if cargo_ver != version:
+                  print(
+                      f"::error file=Cargo.toml::Cargo.toml version ({cargo_ver}) "
+                      f"does not match pyproject.toml ({version})."
+                  )
+                  failed = True
+
+          lock_path = pathlib.Path("pixi.lock")
+          if lock_path.exists():
+              lock_ver = ""
+              found = False
+              for line in lock_path.read_text().splitlines():
+                  name_match = re.match(r"^  name:\s*(\S+)\s*$", line)
+                  if name_match:
+                      candidate = re.sub(r"[-_.]+", "-", name_match.group(1)).lower()
+                      found = candidate == pkg_norm
+                      continue
+                  if found:
+                      ver_match = re.match(r"^  version:\s*(\S+)\s*$", line)
+                      if ver_match:
+                          lock_ver = ver_match.group(1)
+                          break
+              print(f"pixi.lock:      {lock_ver or '<missing>'}")
+              if lock_ver != version:
+                  print(
+                      f"::error file=pixi.lock::pixi.lock pins {pkg_name} ({lock_ver}) "
+                      f"but pyproject.toml is {version}. Run 'pixi install' locally and "
+                      "commit the refreshed pixi.lock."
+                  )
+                  failed = True
+
+          if failed:
+              sys.exit(1)
+          PY
 
   test:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]  # Temporarily disable macOS due to mappy build issues
+        os: [ubuntu-latest]
         python-version: ['3.10', '3.11', '3.12', '3.13']
         include:
-          # Add one macOS test with conda-based installation
           - os: macos-latest
             python-version: '3.11'
             use_conda: true
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
-      with:
-        python-version: ${{ matrix.python-version }}
-        cache: 'pip'
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: 'pip'
 
-    - name: Install system dependencies
-      run: |
-        if [[ "$RUNNER_OS" == "Linux" ]]; then
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake zlib1g-dev
-        fi
+      - name: Install system dependencies
+        run: |
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y build-essential cmake zlib1g-dev
+          fi
 
-    - name: Setup conda (macOS only)
-      if: matrix.use_conda == true
-      uses: conda-incubator/setup-miniconda@v3
-      with:
-        miniforge-version: latest
-        activate-environment: test
-        python-version: ${{ matrix.python-version }}
+      - name: Setup conda (macOS only)
+        if: matrix.use_conda == true
+        uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          activate-environment: test
+          python-version: ${{ matrix.python-version }}
 
-    - name: Install dependencies
-      env:
-        # Force pytantan to build from sdist so all Python versions get the
-        # same AVX2-off baseline. The published cp3x wheels have caused
-        # import-time failures on 3.10/3.11 in this matrix.
-        PIP_NO_BINARY: pytantan
-      run: |
-        if [[ "${{ matrix.use_conda }}" == "true" ]]; then
-          # Use conda for macOS to avoid mappy build issues
-          conda install -c conda-forge -c bioconda mappy numpy pytest pytest-cov cmake -y
-          # Install funannotate2 in editable mode - this will install all dependencies from pyproject.toml
-          pip install -e .
-        else
-          # Linux - use pip as normal
-          python -m pip install --upgrade pip
-          python -m pip install pytest pytest-cov
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          python -m pip install -e .
-        fi
-      shell: bash -l {0}
+      - name: Install dependencies
+        env:
+          # Force pytantan to build from sdist so all Python versions get the
+          # same AVX2-off baseline. The published cp3x wheels have caused
+          # import-time failures on 3.10/3.11 in this matrix.
+          PIP_NO_BINARY: pytantan
+        run: |
+          if [[ "${{ matrix.use_conda }}" == "true" ]]; then
+            # Use conda for macOS to avoid mappy build issues
+            conda install -c conda-forge -c bioconda mappy numpy pytest pytest-cov cmake -y
+            # Install funannotate2 in editable mode - this will install all dependencies from pyproject.toml
+            pip install -e .
+          else
+            # Linux - use pip as normal
+            python -m pip install --upgrade pip
+            python -m pip install pytest pytest-cov
+            python -m pip install -e .
+          fi
+        shell: bash -l {0}
 
-    - name: Run unit tests
-      run: |
-        pytest tests/unit/ tests/test_*.py -v --ignore=tests/unit/test_database_urls.py --cov=funannotate2 --cov-report=xml
-      shell: bash -l {0}
+      - name: Run unit tests
+        run: |
+          pytest tests/unit/ tests/test_*.py -v --ignore=tests/unit/test_database_urls.py --cov=funannotate2 --cov-report=xml
+        shell: bash -l {0}
 
-    - name: Run integration tests without external dependencies
-      run: |
-        pytest tests/integration/test_funannotate_cli.py -v
-      shell: bash -l {0}
+      - name: Run integration tests without external dependencies
+        run: |
+          pytest tests/integration/test_funannotate_cli.py -v
+        shell: bash -l {0}
 
-    - name: Upload coverage reports to Codecov
-      uses: codecov/codecov-action@v5
-      with:
-        token: ${{ secrets.CODECOV_TOKEN }}
-        slug: nextgenusfs/funannotate2
+      - name: Upload coverage reports to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          slug: nextgenusfs/funannotate2
+          fail_ci_if_error: false

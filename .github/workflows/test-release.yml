@@ -3,66 +3,198 @@ name: Test Release to TestPyPI
 on:
   push:
     tags:
-      - 'v*'  # Trigger on version tags like v1.0.0, v2.1.3, etc.
-      - '[0-9]*.[0-9]*.[0-9]*'  # Also trigger on CalVer tags like 25.5.28
+      - 'v*'
+      - '[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PACKAGE_NAME: funannotate2
+  SMOKE_TEST_CMD: funannotate2 --help
 
 jobs:
+  validate-tag:
+    name: Validate version and tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      release_version: ${{ steps.validate.outputs.release_version }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate tag and version consistency
+        id: validate
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text())
+          pkg_name = pyproject["project"]["name"]
+          pkg_norm = re.sub(r"[-_.]+", "-", pkg_name).lower()
+          version = pyproject["project"]["version"]
+          print(f"pyproject.toml: {version}")
+
+          failed = False
+
+          cff_path = pathlib.Path("CITATION.cff")
+          if cff_path.exists():
+              match = re.search(
+                  r"^version:\s*['\"]?([^'\"\n]+?)['\"]?\s*$",
+                  cff_path.read_text(),
+                  re.MULTILINE,
+              )
+              cff_ver = match.group(1) if match else ""
+              print(f"CITATION.cff:   {cff_ver or '<missing>'}")
+              if cff_ver != version:
+                  print(
+                      f"::error file=CITATION.cff::CITATION.cff version ({cff_ver}) "
+                      f"does not match pyproject.toml ({version})."
+                  )
+                  failed = True
+
+          cargo_path = pathlib.Path("Cargo.toml")
+          if cargo_path.exists():
+              cargo_ver = tomllib.loads(cargo_path.read_text())["package"]["version"]
+              print(f"Cargo.toml:     {cargo_ver}")
+              if cargo_ver != version:
+                  print(
+                      f"::error file=Cargo.toml::Cargo.toml version ({cargo_ver}) "
+                      f"does not match pyproject.toml ({version})."
+                  )
+                  failed = True
+
+          lock_path = pathlib.Path("pixi.lock")
+          if lock_path.exists():
+              lock_ver = ""
+              found = False
+              for line in lock_path.read_text().splitlines():
+                  name_match = re.match(r"^  name:\s*(\S+)\s*$", line)
+                  if name_match:
+                      candidate = re.sub(r"[-_.]+", "-", name_match.group(1)).lower()
+                      found = candidate == pkg_norm
+                      continue
+                  if found:
+                      ver_match = re.match(r"^  version:\s*(\S+)\s*$", line)
+                      if ver_match:
+                          lock_ver = ver_match.group(1)
+                          break
+              print(f"pixi.lock:      {lock_ver or '<missing>'}")
+              if lock_ver != version:
+                  print(
+                      f"::error file=pixi.lock::pixi.lock pins {pkg_name} ({lock_ver}) "
+                      f"but pyproject.toml is {version}."
+                  )
+                  failed = True
+
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          tag_pattern = re.compile(
+              r"^v?[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?"
+              r"((a|b|rc)[0-9]+|\.post[0-9]+|\.dev[0-9]+)?$"
+          )
+
+          if ref_type == "tag":
+              if not tag_pattern.match(ref_name):
+                  print(
+                      f"::error::Invalid tag format '{ref_name}'. "
+                      "Expected SemVer/CalVer (e.g., v26.12.21 or 26.12.21)."
+                  )
+                  failed = True
+              tag_version = ref_name.removeprefix("v")
+              if tag_version != version:
+                  print(
+                      f"::error::Tag version ({tag_version}) does not match "
+                      f"pyproject.toml version ({version})."
+                  )
+                  failed = True
+              tag = ref_name
+          else:
+              tag = f"v{version}"
+
+          if failed:
+              sys.exit(1)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+              fh.write(f"release_version={version}\n")
+          PY
+
   build:
-    name: Build distribution 📦
+    name: Build distribution
+    needs: validate-tag
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: "3.x"
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
 
-    - name: Install build dependencies
-      run: |
-        python -m pip install --upgrade pip
-        python -m pip install build
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install build twine
 
-    - name: Build distribution
-      run: python -m build
+      - name: Build and validate distribution
+        run: |
+          python -m build
+          twine check dist/*
 
-    - name: Store the distribution packages
-      uses: actions/upload-artifact@v4
-      with:
-        name: python-package-distributions
-        path: dist/
+      - name: Store distribution packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-package-distributions
+          path: dist/
 
   test-install:
     name: Test installation
     needs: build
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest]  # Focus on Linux for release testing
-        python-version: ['3.10', '3.11']  # Test on min and stable versions
+        os: [ubuntu-latest]
+        python-version: ['3.10', '3.13']
 
     steps:
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
-      with:
-        python-version: ${{ matrix.python-version }}
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
 
-    - name: Download distribution packages
-      uses: actions/download-artifact@v4
-      with:
-        name: python-package-distributions
-        path: dist/
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake zlib1g-dev
 
-    - name: Test wheel installation
-      run: |
-        python -m pip install --upgrade pip
-        python -m pip install dist/*.whl
-        funannotate2 --help
+      - name: Download distribution packages
+        uses: actions/download-artifact@v8
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Test wheel installation
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install dist/*.whl
+          bash -c "$SMOKE_TEST_CMD"
 
   publish-to-testpypi:
-    name: Publish to TestPyPI 🧪
-    needs: [build, test-install]
+    name: Publish to TestPyPI
+    needs: [validate-tag, build, test-install]
     runs-on: ubuntu-latest
 
     environment:
@@ -70,27 +202,54 @@ jobs:
       url: https://test.pypi.org/p/funannotate2
 
     permissions:
-      id-token: write  # IMPORTANT: mandatory for trusted publishing
+      id-token: write
 
     steps:
-    - name: Download distribution packages
-      uses: actions/download-artifact@v4
-      with:
-        name: python-package-distributions
-        path: dist/
+      - name: Download distribution packages
+        uses: actions/download-artifact@v8
+        with:
+          name: python-package-distributions
+          path: dist/
 
-    - name: Publish to TestPyPI
-      uses: pypa/gh-action-pypi-publish@release/v1
-      with:
-        repository-url: https://test.pypi.org/legacy/
-        verbose: true
-        print-hash: true
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          skip-existing: true
+          verbose: true
+          print-hash: true
 
-    - name: Test TestPyPI installation
-      run: |
-        echo "Waiting for package to be available on TestPyPI..."
-        sleep 120  # Wait longer for package to be available
-        echo "Attempting to install from TestPyPI..."
-        python -m pip install --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ funannotate2
-        echo "Testing installation..."
-        funannotate2 --help
+  verify-testpypi:
+    name: Verify TestPyPI installation
+    needs: [validate-tag, publish-to-testpypi]
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_VERSION: ${{ needs.validate-tag.outputs.release_version }}
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake zlib1g-dev
+
+      - name: Install and verify from TestPyPI
+        run: |
+          python -m pip install --upgrade pip
+          for attempt in $(seq 1 18); do
+            echo "Attempt ${attempt}/18: installing ${PACKAGE_NAME}==${RELEASE_VERSION} from TestPyPI..."
+            if python -m pip install --no-cache-dir \
+              --index-url https://test.pypi.org/simple/ \
+              --extra-index-url https://pypi.org/simple/ \
+              "${PACKAGE_NAME}==${RELEASE_VERSION}"; then
+              bash -c "$SMOKE_TEST_CMD"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Failed to install ${PACKAGE_NAME}==${RELEASE_VERSION} from TestPyPI after 180 seconds."
+          exit 1
