@@ -27,8 +27,13 @@ Optional Arguments
 * ``-w, --weights``: Gene predictors and weights
 * ``-ps, --proteins``: Proteins to use for evidence
 * ``-ts, --transcripts``: Transcripts to use for evidence
+* ``-b, --bam``: Short-read RNA-seq BAM (sorted & indexed) for de novo gene models (``annorefine-rnaseq``), hints, and UTR refinement
+* ``--bam-library``: Short-read RNA-seq library strandedness (required if ``--bam`` is set): ``RF``, ``FR``, ``UU``, ``F``, ``R``, ``U``
+* ``-lb, --long-reads-bam``: Long-read (ONT/PacBio) RNA-seq BAM (sorted & indexed, e.g. ``minimap2 -ax splice``) for de novo gene models (``annorefine-ont``) and splice-corrected hints
+* ``--long-reads-library``: Long-read RNA-seq strandedness (default: ``auto`` uses ``ts:A``/``XS:A`` tags + splice motifs for ONT cDNA; use ``F`` for ONT Direct RNA or PacBio Iso-Seq)
 * ``-c, --cpus``: Number of CPUs to use (default: 2)
-* ``-mi, --max-intron``: Maximum intron length (default: 3000)
+* ``--min-intron``: Minimum intron length (default: 11)
+* ``--max-intron``: Maximum intron length (default: 3000)
 * ``-hl, --header-len``: Max length for fasta headers (default: 100)
 * ``-l, --locus-tag``: Locus tag for genes, perhaps assigned by NCBI, e.g. VC83 (default: FUN2_)
 * ``-n, --numbering``: Specify start of gene numbering (default: 1)
@@ -49,6 +54,7 @@ The ``predict`` command performs the following steps:
 
    * **Protein evidence**: Proteins are aligned to the genome using `miniprot <https://github.com/lh3/miniprot>`_
    * **Transcript evidence**: Transcripts are aligned to the genome using `gapmm2 <https://github.com/nextgenusfs/gapmm2>`_
+   * **Short-read / ONT RNA-seq BAMs**: `annorefine <https://github.com/nextgenusfs/annorefine>`_ builds de novo coding models (``annorefine-rnaseq`` and/or ``annorefine-ont``) and generates hints for Augustus and GeneMark (raw ``bam2hints`` for short reads; splice-corrected intron/exon/splice-site hints from ``annorefine denovo -L`` for ONT long reads)
    * Evidence alignments are converted to hints for `augustus <https://bioinf.uni-greifswald.de/augustus/>`_
 
 3. **Run ab initio gene predictors**:
@@ -64,13 +70,14 @@ The ``predict`` command performs the following steps:
 
 4. **Generate consensus gene models**:
 
-   * The `GFFtk <https://github.com/nextgenusfs/gfftk>`_ consensus module is used to integrate all evidence and ab initio predictions
-   * Gene models are weighted based on the reliability of each source
+   * The `GFFtk <https://github.com/nextgenusfs/gfftk>`_ consensus module is used to integrate all evidence and ab initio predictions (including ``annorefine-rnaseq`` and ``annorefine-ont`` when BAM inputs are provided)
+   * Gene models are weighted based on the reliability of each source (RNA-seq de novo sets default to weight ``2`` when non-empty and can be overridden with ``-w``)
    * Overlapping gene models are resolved based on evidence and prediction quality
    * Gene models are filtered based on various criteria (e.g., minimum protein length)
 
-5. **Annotate gene models**:
+5. **Refine UTRs and annotate gene models**:
 
+   * If a short-read ``--bam`` or stranded long-read ``--long-reads-bam`` (``F``/``R``) is provided, ``annorefine.refine()`` polishes 5'/3' UTRs on the consensus models (skipped for unstranded ONT cDNA because ``annorefine-ont`` models already include UTRs in consensus)
    * Gene models are assigned unique IDs based on the locus tag and numbering
    * Gene models are sorted by genomic location
    * Gene models are output in GFF3, TBL, and GenBank formats
@@ -80,12 +87,30 @@ The ``predict`` command performs the following steps:
 Evidence-Based Prediction
 ----------------------
 
-For best results, provide protein and/or transcript evidence. By defualt, the UniProt/SwissProt database is used for protein evidence.
+For best results, provide protein, transcript, and/or RNA-seq BAM evidence. By default, the UniProt/SwissProt database is used for protein evidence.
 
 .. code-block:: bash
 
     funannotate2 predict -f genome.fasta -o predict_results -p pretrained_species -s "Aspergillus fumigatus" \
         -ps uniprot_fungi.fasta -ts rnaseq_transcripts.fasta
+
+You can pass a short-read BAM, an ONT/PacBio long-read BAM, or **both** together:
+
+.. code-block:: bash
+
+    # Short-read Illumina BAM only
+    funannotate2 predict -f genome.fasta -o predict_results -p params.json -s "Neurospora crassa" \
+        --bam rnaseq.bam --bam-library RF --cpus 8
+
+    # ONT cDNA long-read BAM only (auto uses minimap2 ts:A / XS:A tags + splice motifs)
+    funannotate2 predict -f genome.fasta -o predict_results -p params.json -s "Aspergillus niger" \
+        --long-reads-bam ont_cdna.bam --long-reads-library auto --cpus 8
+
+    # Combine short-read Illumina + ONT Direct RNA BAMs
+    funannotate2 predict -f genome.fasta -o predict_results -p params.json -s "Aspergillus niger" \
+        --bam illumina.bam --bam-library RF \
+        --long-reads-bam ont_drna.bam --long-reads-library F \
+        --cpus 8
 
 Protein evidence should be in FASTA format and can include:
 

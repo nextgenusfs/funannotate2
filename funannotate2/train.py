@@ -35,6 +35,117 @@ from .utilities import (
 )
 from .config import busco_taxonomy, augustus_species
 
+VALID_SHORT_READ_LIBRARIES = {"RF", "FR", "UU", "F", "R", "U"}
+VALID_LONG_READ_LIBRARIES = {"auto", "F", "R", "U"}
+MIN_RNASEQ_TRAIN_MODELS = 500
+
+
+def _get_opt_str(args, attr, default=None):
+    """Return a non-empty string attribute from argparse Namespace, ignoring MagicMock defaults."""
+    val = getattr(args, attr, default)
+    return val if isinstance(val, str) and val else default
+
+
+def generate_rnaseq_training_set(
+    training_fasta,
+    training_header_map,
+    misc_dir,
+    bam=None,
+    bam_library=None,
+    long_reads_bam=None,
+    long_reads_library="auto",
+    cpus=1,
+    logger=None,
+):
+    """Build a training-model dict from short-read and/or ONT long-read BAMs via annorefine.denovo().
+
+    Returns:
+        tuple[dict, int]: (merged complete coding models dict with source-prefixed keys,
+                           number of multi-exon models in the merged set).
+    """
+    active_log = logger or logging.getLogger(__name__)
+    try:
+        import annorefine
+    except ImportError as exc:
+        raise RuntimeError(
+            "annorefine is required to generate RNA-seq training models from --bam / --long-reads-bam"
+        ) from exc
+
+    if not hasattr(annorefine, "denovo"):
+        raise RuntimeError(
+            "Installed annorefine does not provide denovo(); upgrade annorefine to train from BAM files"
+        )
+
+    def _is_complete_coding(model):
+        if "mRNA" not in model.get("type", ()):
+            return False
+        cds_list = model.get("CDS") or []
+        if not cds_list or not cds_list[0]:
+            return False
+        prot_list = model.get("protein") or []
+        if not prot_list or not prot_list[0]:
+            return False
+        prot = prot_list[0]
+        return prot.startswith("M") and prot.endswith("*")
+
+    jobs = []
+    if bam and bam_library:
+        jobs.append(
+            (
+                "rnaseq",
+                bam,
+                os.path.join(misc_dir, "rnaseq_training_set.gff3"),
+                bam_library,
+                False,
+                15,
+            )
+        )
+    if long_reads_bam:
+        jobs.append(
+            (
+                "ont",
+                long_reads_bam,
+                os.path.join(misc_dir, "ont_training_set.gff3"),
+                long_reads_library,
+                True,
+                5,
+            )
+        )
+
+    merged = {}
+    multi_exon = 0
+    for prefix, bam_path, out_gff, lib_type, is_long, min_cov in jobs:
+        active_log.info(
+            f"Generating {prefix} training models with annorefine denovo "
+            f"[long_reads={is_long}, library={lib_type}, min_novel_gene_coverage={min_cov}]"
+        )
+        annorefine.denovo(
+            fasta_file=training_fasta,
+            bam_file=bam_path,
+            output_file=out_gff,
+            library_type=lib_type,
+            long_reads=is_long,
+            min_novel_gene_coverage=min_cov,
+            contig_map=training_header_map,
+            threads=cpus,
+        )
+        if not checkfile(out_gff):
+            active_log.warning(f"No {prefix} training GFF3 produced at {out_gff}")
+            continue
+        parsed = gff2dict(out_gff, training_fasta)
+        kept_here = 0
+        for k, v in parsed.items():
+            if _is_complete_coding(v):
+                merged[f"{prefix}_{k}"] = v
+                kept_here += 1
+                if len(v["CDS"][0]) > 1:
+                    multi_exon += 1
+        active_log.info(
+            f"Loaded {kept_here} complete coding training models from {prefix} ({out_gff})"
+        )
+
+    return merged, multi_exon
+
 
 def train(args):
     """
@@ -54,6 +165,34 @@ def train(args):
     # This function is a wrapper for training augustus, snap, glimmerhmm, etc. If a training set is not passed
     # then it will run buscolite to generate a training set. Training set in GFF3 format will then be used to run
     # the training functions located in abinitio.py, ie train_snap(), train_augustus(), train_glimmerhmm(), etc.
+    # Validate optional short-read and long-read BAM arguments
+    bam = _get_opt_str(args, "bam")
+    bam_library = _get_opt_str(args, "bam_library")
+    if bam:
+        if not bam_library or bam_library not in VALID_SHORT_READ_LIBRARIES:
+            sys.stderr.write(
+                "ERROR: --bam-library is required when --bam is provided. "
+                "Valid options: RF, FR, UU, F, R, U\n"
+            )
+            raise SystemExit(1)
+        if not os.path.isfile(bam):
+            sys.stderr.write(f"ERROR: BAM file not found: {bam}\n")
+            raise SystemExit(1)
+
+    long_reads_bam = _get_opt_str(args, "long_reads_bam")
+    long_reads_library = _get_opt_str(args, "long_reads_library", default="auto")
+    if long_reads_bam:
+        if long_reads_library not in VALID_LONG_READ_LIBRARIES:
+            sys.stderr.write(
+                "ERROR: Invalid --long-reads-library value. Valid options: auto, F, R, U\n"
+            )
+            raise SystemExit(1)
+        if not os.path.isfile(long_reads_bam):
+            sys.stderr.write(
+                f"ERROR: Long-read BAM file not found: {long_reads_bam}\n"
+            )
+            raise SystemExit(1)
+
     misc_dir, res_dir, log_dir = create_directories(args.out, base="train")
     # start logger
     global logger
@@ -157,10 +296,101 @@ def train(args):
     # params.json output below.
     busco_model_path = ensure_busco_lineage(busco_species, logger)
 
-    # run buscolite on genome to get training set
+    # run buscolite and/or annorefine denovo on genome to get training set
     filt_train_models = os.path.join(misc_dir, "training-models.final.gff3")
     if not os.path.isfile(filt_train_models):
-        if args.training_set is None:
+        explicit_training_set = _get_opt_str(args, "training_set")
+        if explicit_training_set is not None:
+            if bam or long_reads_bam:
+                logger.warning(
+                    "Both --training-set and --bam/--long-reads-bam were provided; "
+                    "using --training-set and ignoring BAM files for training."
+                )
+            # Map user training set contigs directly via training_header_map so
+            # short-contig filtering never shifts contig_N assignments.
+            train_temp = os.path.join(misc_dir, "training-set.temp.gff3")
+            gff_rename_map = {v: k for k, v in training_header_map.items()}
+            skipped_lines = 0
+            with open(explicit_training_set, "r") as infile, open(train_temp, "w") as outfile:
+                for line in infile:
+                    if line.startswith("##FASTA"):
+                        break
+                    if line.startswith("#") or not line.strip():
+                        outfile.write(line)
+                        continue
+                    cols = line.split("\t")
+                    if len(cols) >= 9 and cols[0] in gff_rename_map:
+                        cols[0] = gff_rename_map[cols[0]]
+                        outfile.write("\t".join(cols))
+                    else:
+                        skipped_lines += 1
+            if skipped_lines > 0:
+                logger.info(
+                    f"Excluded {skipped_lines} training GFF3 feature lines on filtered contigs (< {args.min_contig_length:,} bp)"
+                )
+            args.training_set = train_temp
+            raw_train_set = gff2dict(args.training_set, TrainingGenomeFasta)
+            # user might pass in a training set that has other models, we only want protein coding, so filter
+            train_set = {
+                k: v
+                for k, v in raw_train_set.items()
+                if "mRNA" in v.get("type", ()) and v.get("CDS") and len(v["CDS"][0]) > 0
+            }
+            logger.info(
+                f"Training set [{args.training_set}] loaded with {len(train_set)} gene models"
+            )
+        elif bam or long_reads_bam:
+            train_set, multi_exon_count = generate_rnaseq_training_set(
+                TrainingGenomeFasta,
+                training_header_map,
+                misc_dir,
+                bam=bam,
+                bam_library=bam_library,
+                long_reads_bam=long_reads_bam,
+                long_reads_library=long_reads_library,
+                cpus=args.cpus,
+                logger=logger,
+            )
+            if multi_exon_count < MIN_RNASEQ_TRAIN_MODELS:
+                logger.warning(
+                    f"RNA-seq de novo training set yielded only {multi_exon_count} multi-exon models "
+                    f"(< {MIN_RNASEQ_TRAIN_MODELS}); supplementing with buscolite"
+                )
+                busco_train_gff = os.path.join(misc_dir, "busco_training_set.gff3")
+                if not os.path.isfile(busco_train_gff):
+                    logger.info(
+                        f"Choosing best busco species based on taxonomy: {busco_species}"
+                    )
+                    log("Running buscolite to supplement training set using filtered genome")
+                    run_buscolite(
+                        TrainingGenomeFasta,
+                        busco_model_path,
+                        busco_train_gff,
+                        species=aug_species,
+                        cpus=args.cpus,
+                        log=logger,
+                    )
+                    if not checkfile(busco_train_gff):
+                        logger.critical("BUSCOlite failed to generate training set")
+                        raise SystemExit(1)
+                else:
+                    logger.info(f"Existing BUSCO results found: {busco_train_gff}")
+                raw_busco = gff2dict(busco_train_gff, TrainingGenomeFasta)
+                busco_kept = 0
+                for k, v in raw_busco.items():
+                    if "mRNA" in v.get("type", ()) and v.get("CDS") and len(v["CDS"][0]) > 0:
+                        train_set[f"busco_{k}"] = v
+                        busco_kept += 1
+                logger.info(
+                    f"Supplemented RNA-seq training models with {busco_kept} buscolite models "
+                    f"(merged total={len(train_set)})"
+                )
+            else:
+                logger.info(
+                    f"Using {len(train_set)} RNA-seq de novo training models "
+                    f"({multi_exon_count} multi-exon); skipping buscolite"
+                )
+        else:
             args.training_set = os.path.join(misc_dir, "busco_training_set.gff3")
             if not os.path.isfile(args.training_set):
                 logger.info(
@@ -180,42 +410,15 @@ def train(args):
                     raise SystemExit(1)
             else:
                 logger.info(f"Existing BUSCO results found: {args.training_set}")
-        else:
-            # Map user training set contigs directly via training_header_map so
-            # short-contig filtering never shifts contig_N assignments.
-            train_temp = os.path.join(misc_dir, "training-set.temp.gff3")
-            gff_rename_map = {v: k for k, v in training_header_map.items()}
-            skipped_lines = 0
-            with open(args.training_set, "r") as infile, open(train_temp, "w") as outfile:
-                for line in infile:
-                    if line.startswith("##FASTA"):
-                        break
-                    if line.startswith("#") or not line.strip():
-                        outfile.write(line)
-                        continue
-                    cols = line.split("\t")
-                    if len(cols) >= 9 and cols[0] in gff_rename_map:
-                        cols[0] = gff_rename_map[cols[0]]
-                        outfile.write("\t".join(cols))
-                    else:
-                        skipped_lines += 1
-            if skipped_lines > 0:
-                logger.info(
-                    f"Excluded {skipped_lines} training GFF3 feature lines on filtered contigs (< {args.min_contig_length:,} bp)"
-                )
-            args.training_set = train_temp
-
-        # load GFF3 training set against the filtered training genome
-        raw_train_set = gff2dict(args.training_set, TrainingGenomeFasta)
-        # user might pass in a training set that has other models, we only want protein coding, so filter
-        train_set = {
-            k: v
-            for k, v in raw_train_set.items()
-            if "mRNA" in v.get("type", ()) and v.get("CDS") and len(v["CDS"][0]) > 0
-        }
-        logger.info(
-            f"Training set [{args.training_set}] loaded with {len(train_set)} gene models"
-        )
+            raw_train_set = gff2dict(args.training_set, TrainingGenomeFasta)
+            train_set = {
+                k: v
+                for k, v in raw_train_set.items()
+                if "mRNA" in v.get("type", ()) and v.get("CDS") and len(v["CDS"][0]) > 0
+            }
+            logger.info(
+                f"Training set [{args.training_set}] loaded with {len(train_set)} gene models"
+            )
 
         if len(train_set) == 0:
             logger.critical(

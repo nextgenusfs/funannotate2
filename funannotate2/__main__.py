@@ -234,14 +234,31 @@ def predict_subparser(subparsers):
         "-b",
         "--bam",
         required=False,
-        help="RNA-seq alignment file in BAM format for generating hints and UTR refinement",
+        help="Short-read RNA-seq BAM (sorted & indexed) for de novo gene models, hints, and UTR refinement",
         metavar="",
     )
     optional_args.add_argument(
         "--bam-library",
         required=False,
-        choices=["RF", "FR", "UU"],
-        help="RNA-seq library strandedness (required if --bam is set): RF (dUTP/NSR), FR (Ligation eg TruSeq), UU (Unstranded)",
+        choices=["RF", "FR", "UU", "F", "R", "U"],
+        help="Short-read RNA-seq library strandedness (required if --bam is set): RF, FR, UU, F, R, U",
+        metavar="",
+    )
+    optional_args.add_argument(
+        "-lb",
+        "--long-reads-bam",
+        dest="long_reads_bam",
+        required=False,
+        help="Long-read (ONT/PacBio) RNA-seq BAM (sorted & indexed, e.g. minimap2 -ax splice) for de novo gene models and splice-corrected hints",
+        metavar="",
+    )
+    optional_args.add_argument(
+        "--long-reads-library",
+        dest="long_reads_library",
+        required=False,
+        default="auto",
+        choices=["auto", "F", "R", "U"],
+        help="Long-read RNA-seq library strandedness (default: auto uses ts:A/XS:A tags + splice motifs for ONT cDNA; use F for ONT Direct RNA or PacBio Iso-Seq)",
         metavar="",
     )
     optional_args.add_argument(
@@ -371,6 +388,37 @@ def train_subparser(subparsers):
         "--training-set",
         dest="training_set",
         help="Training set to use in GFF3 format",
+        metavar="",
+    )
+    optional_args.add_argument(
+        "-b",
+        "--bam",
+        required=False,
+        help="Short-read RNA-seq BAM (sorted & indexed) to build training models via annorefine denovo",
+        metavar="",
+    )
+    optional_args.add_argument(
+        "--bam-library",
+        required=False,
+        choices=["RF", "FR", "UU", "F", "R", "U"],
+        help="Short-read RNA-seq library strandedness (required if --bam is set): RF, FR, UU, F, R, U",
+        metavar="",
+    )
+    optional_args.add_argument(
+        "-lb",
+        "--long-reads-bam",
+        dest="long_reads_bam",
+        required=False,
+        help="Long-read (ONT/PacBio) RNA-seq BAM (sorted & indexed, e.g. minimap2 -ax splice) to build training models via annorefine denovo -L",
+        metavar="",
+    )
+    optional_args.add_argument(
+        "--long-reads-library",
+        dest="long_reads_library",
+        required=False,
+        default="auto",
+        choices=["auto", "F", "R", "U"],
+        help="Long-read RNA-seq library strandedness (default: auto uses ts:A/XS:A tags + splice motifs for ONT cDNA; use F for ONT Direct RNA or PacBio Iso-Seq)",
         metavar="",
     )
     optional_args.add_argument("--strain", help="Strain/isolate name", metavar="")

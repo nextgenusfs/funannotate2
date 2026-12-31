@@ -83,6 +83,10 @@ Required arguments:
 Optional arguments:
 
 * ``-t, --training-set``: Training set to use in GFF3 format
+* ``-b, --bam``: Short-read RNA-seq BAM (sorted & indexed) to build training models via ``annorefine.denovo()``
+* ``--bam-library``: Short-read RNA-seq library strandedness (required if ``--bam`` is set): ``RF``, ``FR``, ``UU``, ``F``, ``R``, ``U``
+* ``-lb, --long-reads-bam``: Long-read (ONT/PacBio) RNA-seq BAM (sorted & indexed) to build training models via ``annorefine.denovo(long_reads=True)``
+* ``--long-reads-library``: Long-read RNA-seq strandedness (default: ``auto``; use ``F`` for ONT Direct RNA or PacBio Iso-Seq)
 * ``--strain``: Strain/isolate name
 * ``--cpus``: Number of CPUs to use (default: 2)
 * ``--optimize-augustus``: Run Augustus mediated optimized training (not recommended) (default: False)
@@ -90,8 +94,8 @@ Optional arguments:
 
 **How it works:**
 
-1. If no training set is provided, BUSCOlite is used to identify conserved single-copy orthologs in the genome
-2. The identified orthologs are used to create a training set of gene models
+1. If no training set is provided, ``annorefine.denovo()`` (when ``--bam`` / ``--long-reads-bam`` is passed, supplemented by BUSCOlite if <500 multi-exon models) or BUSCOlite identifies complete coding gene models
+2. The resulting models are used to create a training set of gene models
 3. The training set is filtered and split into test and train sets
 4. Augustus, SNAP, and GlimmerHMM are trained using the training set
 5. The trained parameters are saved in a JSON file that can be used with the ``predict`` command
@@ -121,8 +125,13 @@ Optional arguments:
 * ``-w, --weights``: Gene predictors and weights
 * ``-ps, --proteins``: Proteins to use for evidence
 * ``-ts, --transcripts``: Transcripts to use for evidence
+* ``-b, --bam``: Short-read RNA-seq BAM (sorted & indexed) for de novo gene models (``annorefine-rnaseq``), hints, and UTR refinement
+* ``--bam-library``: Short-read RNA-seq library strandedness (required if ``--bam`` is set): ``RF``, ``FR``, ``UU``, ``F``, ``R``, ``U``
+* ``-lb, --long-reads-bam``: Long-read (ONT/PacBio) RNA-seq BAM (sorted & indexed) for de novo gene models (``annorefine-ont``) and splice-corrected hints
+* ``--long-reads-library``: Long-read RNA-seq strandedness (default: ``auto``; use ``F`` for ONT Direct RNA or PacBio Iso-Seq)
 * ``-c, --cpus``: Number of CPUs to use (default: 2)
-* ``-mi, --max-intron``: Maximum intron length (default: 3000)
+* ``--min-intron``: Minimum intron length (default: 11)
+* ``--max-intron``: Maximum intron length (default: 3000)
 * ``-hl, --header-len``: Max length for fasta headers (default: 100)
 * ``-l, --locus-tag``: Locus tag for genes, perhaps assigned by NCBI, e.g. VC83 (default: FUN2_)
 * ``-n, --numbering``: Specify start of gene numbering (default: 1)

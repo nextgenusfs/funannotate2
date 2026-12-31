@@ -18,6 +18,7 @@ from natsort import natsorted
 from .abinitio import (
     collect_genemark_intron_hints_from_alignments,
     evidence2hints,
+    gff3_models_to_hints,
     run_augustus,
     run_genemark,
     run_glimmerhmm,
@@ -41,6 +42,7 @@ from .utilities import (
     consensus_needs_rebuild,
     create_directories,
     create_tmpdir,
+    denovo_predictions_needs_rebuild,
     ensure_busco_lineage,
     file_sha256,
     filter_and_write_gff3,
@@ -52,6 +54,7 @@ from .utilities import (
     utr_refinement_needs_rebuild,
     which_path,
     write_consensus_weights,
+    write_denovo_predictions_record,
     write_utr_refinement_record,
 )
 
@@ -98,6 +101,139 @@ def _write_sorted_hints(contigs, tmp_dir, suffix, output_path, logger, label="Hi
         for hint in all_hints:
             outfile.write(hint + "\n")
     logger.info(f"{label} saved to: {output_path}")
+
+
+VALID_SHORT_READ_LIBRARIES = {"RF", "FR", "UU", "F", "R", "U"}
+VALID_LONG_READ_LIBRARIES = {"auto", "F", "R", "U"}
+RNASEQ_DENOVO_SOURCES = {"annorefine-rnaseq", "annorefine-ont"}
+
+
+def _get_opt_str(args, attr, default=None):
+    """Return a non-empty string attribute from argparse Namespace, ignoring MagicMock defaults."""
+    val = getattr(args, attr, default)
+    return val if isinstance(val, str) and val else default
+
+
+def run_annorefine_denovo(
+    fasta_file,
+    bam_file,
+    output_gff,
+    record_file,
+    contig_map,
+    library_type,
+    long_reads,
+    source_name,
+    min_protein_length,
+    max_protein_length,
+    cpus,
+    logger,
+):
+    """Run annorefine.denovo() with caching and protein-length/source filtering.
+
+    Returns:
+        tuple[str | None, int]: (output_gff path or None if unavailable/empty, kept gene count).
+    """
+    rebuild, reason = denovo_predictions_needs_rebuild(
+        output_gff,
+        record_file,
+        fasta_file,
+        bam_file,
+        library_type,
+        long_reads=long_reads,
+        min_protein_length=min_protein_length,
+        max_protein_length=max_protein_length,
+    )
+    if not rebuild:
+        logger.info(
+            f"Existing {source_name} de novo predictions found with matching inputs, will re-use and continue"
+        )
+        kept = 0
+        with open(output_gff, "r") as fh:
+            for line in fh:
+                if not line.startswith("#"):
+                    cols = line.split("\t")
+                    if len(cols) >= 3 and cols[2] == "gene":
+                        kept += 1
+        return output_gff, kept
+
+    if checkfile(output_gff):
+        logger.info(f"Re-running {source_name} de novo predictions: {reason}")
+    remove_files([output_gff, record_file])
+
+    try:
+        import annorefine
+    except ImportError:
+        logger.warning(
+            f"annorefine module not found, skipping {source_name} de novo gene prediction"
+        )
+        return None, 0
+
+    if not hasattr(annorefine, "denovo"):
+        logger.warning(
+            f"Installed annorefine does not provide denovo(); upgrade annorefine to enable {source_name} gene prediction"
+        )
+        return None, 0
+
+    raw_tmp = f"{output_gff}.raw.tmp"
+    mode_label = "long-read (ONT)" if long_reads else "short-read"
+    logger.info(
+        f"Running annorefine denovo in {mode_label} mode [source={source_name}, library={library_type}]"
+    )
+    try:
+        result = annorefine.denovo(
+            fasta_file=fasta_file,
+            bam_file=bam_file,
+            output_file=raw_tmp,
+            library_type=library_type,
+            long_reads=long_reads,
+            contig_map=contig_map,
+            threads=cpus,
+        )
+        if not checkfile(raw_tmp):
+            logger.warning(
+                f"annorefine denovo produced no output for {source_name}; skipping"
+            )
+            return None, 0
+
+        stats = filter_and_write_gff3(
+            raw_tmp,
+            output_gff,
+            min_protein_length=min_protein_length,
+            max_protein_length=max_protein_length,
+            source=source_name,
+        )
+        kept = stats["kept"]
+        if kept > 0:
+            write_denovo_predictions_record(
+                record_file,
+                fasta_file,
+                bam_file,
+                library_type,
+                long_reads=long_reads,
+                min_protein_length=min_protein_length,
+                max_protein_length=max_protein_length,
+            )
+            multi = result.get("multi_exon_genes", "?") if isinstance(result, dict) else "?"
+            single = result.get("single_exon_genes", "?") if isinstance(result, dict) else "?"
+            logger.info(
+                f"{source_name} predictions filtered: {kept} kept, {stats['filtered']} filtered "
+                f"(raw multi-exon={multi}, single-exon={single}; protein length {min_protein_length}-{max_protein_length} aa)"
+            )
+            return output_gff, kept
+
+        remove_files([output_gff, record_file])
+        logger.warning(
+            f"{source_name} produced 0 gene models passing protein length filter "
+            f"({min_protein_length}-{max_protein_length} aa)"
+        )
+        return None, 0
+    except Exception as e:
+        logger.error(f"Error running annorefine denovo ({source_name}): {e}")
+        remove_files([output_gff, record_file])
+        return None, 0
+    finally:
+        if os.path.exists(raw_tmp):
+            os.remove(raw_tmp)
 
 
 def predict(args):
@@ -187,15 +323,32 @@ def predict(args):
             )
         raise SystemExit(1)
 
-    # Validate BAM arguments
-    if hasattr(args, "bam") and args.bam:
-        if not hasattr(args, "bam_library") or not args.bam_library:
+    # Validate short-read and long-read BAM arguments
+    bam = _get_opt_str(args, "bam")
+    bam_library = _get_opt_str(args, "bam_library")
+    if bam:
+        if not bam_library or bam_library not in VALID_SHORT_READ_LIBRARIES:
             sys.stderr.write(
-                "ERROR: --bam-library is required when --bam is provided. Valid options: RF, FR, UU\n"
+                "ERROR: --bam-library is required when --bam is provided. "
+                "Valid options: RF, FR, UU, F, R, U\n"
             )
             raise SystemExit(1)
-        if not os.path.isfile(args.bam):
-            sys.stderr.write(f"ERROR: BAM file not found: {args.bam}\n")
+        if not os.path.isfile(bam):
+            sys.stderr.write(f"ERROR: BAM file not found: {bam}\n")
+            raise SystemExit(1)
+
+    long_reads_bam = _get_opt_str(args, "long_reads_bam")
+    long_reads_library = _get_opt_str(args, "long_reads_library", default="auto")
+    if long_reads_bam:
+        if long_reads_library not in VALID_LONG_READ_LIBRARIES:
+            sys.stderr.write(
+                "ERROR: Invalid --long-reads-library value. Valid options: auto, F, R, U\n"
+            )
+            raise SystemExit(1)
+        if not os.path.isfile(long_reads_bam):
+            sys.stderr.write(
+                f"ERROR: Long-read BAM file not found: {long_reads_bam}\n"
+            )
             raise SystemExit(1)
 
     # create output directories
@@ -440,6 +593,54 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
             else:
                 logger.error(f"ERROR: -e {ext} is not a valid file, skipping.")
 
+    # Run annorefine de novo gene prediction for explicit short-read and/or long-read BAMs
+    bam = _get_opt_str(args, "bam")
+    bam_library = _get_opt_str(args, "bam_library")
+    long_reads_bam = _get_opt_str(args, "long_reads_bam")
+    long_reads_library = _get_opt_str(args, "long_reads_library", default="auto")
+
+    denovo_preds = []
+    denovo_counts = {}
+    ont_denovo_gff = None
+    if bam and bam_library:
+        rnaseq_gff, rnaseq_count = run_annorefine_denovo(
+            fasta_file=GenomeFasta,
+            bam_file=bam,
+            output_gff=os.path.join(misc_dir, "predictions.annorefine-rnaseq.gff3"),
+            record_file=os.path.join(misc_dir, "predictions.annorefine-rnaseq.json"),
+            contig_map=contig_name_map,
+            library_type=bam_library,
+            long_reads=False,
+            source_name="annorefine-rnaseq",
+            min_protein_length=args.min_protein_length,
+            max_protein_length=args.max_protein_length,
+            cpus=args.cpus,
+            logger=logger,
+        )
+        if rnaseq_gff:
+            denovo_preds.append(rnaseq_gff)
+            denovo_counts["annorefine-rnaseq"] = rnaseq_count
+
+    if long_reads_bam:
+        ont_gff, ont_count = run_annorefine_denovo(
+            fasta_file=GenomeFasta,
+            bam_file=long_reads_bam,
+            output_gff=os.path.join(misc_dir, "predictions.annorefine-ont.gff3"),
+            record_file=os.path.join(misc_dir, "predictions.annorefine-ont.json"),
+            contig_map=contig_name_map,
+            library_type=long_reads_library,
+            long_reads=True,
+            source_name="annorefine-ont",
+            min_protein_length=args.min_protein_length,
+            max_protein_length=args.max_protein_length,
+            cpus=args.cpus,
+            logger=logger,
+        )
+        if ont_gff:
+            ont_denovo_gff = ont_gff
+            denovo_preds.append(ont_gff)
+            denovo_counts["annorefine-ont"] = ont_count
+
     # lets see if already run, get list of expected output files
     Consensus = os.path.join(misc_dir, "consensus.predictions.gff3")
     ab_files_missing = []
@@ -451,21 +652,17 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
         # Split contigs only when ab initio prediction actually needs to run
         contigs = _split_fasta_to_dir(GenomeFasta, tmp_dir)
 
-        # Generate hints from BAM if provided
-        bam_hints_files = {}
-        bam_stats = {
-            "total_hints": 0,
-            "contigs_with_hints": 0,
-            "contigs_without_hints": 0,
-        }
-        if (
-            hasattr(args, "bam")
-            and args.bam
-            and hasattr(args, "bam_library")
-            and args.bam_library
-        ):
+        # Collect per-contig RNA-seq hint files from short-read bam2hints and/or ONT denovo models
+        rna_hints_by_contig = {}
+        if bam and bam_library:
+            bam_hints_files = {}
+            bam_stats = {
+                "total_hints": 0,
+                "contigs_with_hints": 0,
+                "contigs_without_hints": 0,
+            }
             logger.info(
-                f"Generating hints from BAM file using annorefine (library type: {args.bam_library})"
+                f"Generating hints from BAM file using annorefine (library type: {bam_library})"
             )
             try:
                 import annorefine
@@ -476,9 +673,9 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
                     orig_name = contig_name_map.get(c_stem)
                     out_file = os.path.join(tmp_dir, f"{c_name}.bam_hints.gff")
                     annorefine.bam2hints(
-                        bam_file=args.bam,
+                        bam_file=bam,
                         output_file=out_file,
-                        library_type=args.bam_library,
+                        library_type=bam_library,
                         contig=orig_name,
                         contig_map=inv_contig_map,
                         min_intron_len=args.min_intron,
@@ -502,6 +699,7 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
                 for c_name, out_file, hint_count in bam_results:
                     if out_file is not None:
                         bam_hints_files[c_name] = out_file
+                        rna_hints_by_contig.setdefault(c_name, []).append(out_file)
                         bam_stats["total_hints"] += hint_count
                         bam_stats["contigs_with_hints"] += 1
                     else:
@@ -519,7 +717,7 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
                     bam_hints_output = os.path.join(misc_dir, "bam.hints.gff")
                     try:
                         with open(bam_hints_output, "w") as outfile:
-                            for contig_name, bam_hints_file in bam_hints_files.items():
+                            for _contig_name, bam_hints_file in bam_hints_files.items():
                                 with open(bam_hints_file, "r") as infile:
                                     for line in infile:
                                         if not line.startswith("#"):
@@ -537,17 +735,60 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
             except Exception as e:
                 logger.error(f"Error generating BAM hints: {e}")
 
+        if ont_denovo_gff:
+            logger.info(
+                "Generating splice-corrected hints from ONT annorefine denovo models"
+            )
+            try:
+                ont_hints_files = gff3_models_to_hints(
+                    ont_denovo_gff,
+                    tmp_dir,
+                    contigs,
+                    min_intron=args.min_intron,
+                    max_intron=args.max_intron,
+                )
+                ont_hint_count = 0
+                for c_name, out_file in ont_hints_files.items():
+                    rna_hints_by_contig.setdefault(c_name, []).append(out_file)
+                    with open(out_file, "r") as f:
+                        ont_hint_count += sum(
+                            1 for line in f if not line.startswith("#")
+                        )
+                if ont_hint_count > 0:
+                    logger.info(
+                        f"ONT splice-corrected hints complete: {ont_hint_count:,} hints "
+                        f"across {len(ont_hints_files)} contigs"
+                    )
+                    ont_hints_output = os.path.join(misc_dir, "ont.hints.gff")
+                    try:
+                        _write_sorted_hints(
+                            contigs,
+                            tmp_dir,
+                            ".ont_hints.gff",
+                            ont_hints_output,
+                            logger,
+                            label="ONT hints",
+                        )
+                    except Exception as e:
+                        logger.warning(f"Failed to save ONT hints file: {e}")
+                else:
+                    logger.warning(
+                        "No ONT splice-corrected hints were generated from denovo models"
+                    )
+            except Exception as e:
+                logger.error(f"Error generating ONT splice-corrected hints: {e}")
+
         if "augustus" in params["abinitio"]:  # generate hintsfiles
             logger.info("Parsing alignments and generating hintsfile for Augustus")
             # Generate hints from protein/transcript alignments
             evidence2hints(ProtAlign, TranAlign, contigs, tmp_dir)
 
-            # Join BAM hints with alignment hints if available
-            if bam_hints_files:
-                logger.info("Merging BAM hints with alignment hints for Augustus")
+            # Join RNA-seq (short-read and/or ONT) hints with alignment hints if available
+            if rna_hints_by_contig:
+                logger.info("Merging RNA-seq hints with alignment hints for Augustus")
                 merge_stats = {
                     "merged": 0,
-                    "bam_only": 0,
+                    "rna_only": 0,
                     "alignment_only": 0,
                     "total_hints_before": 0,
                     "total_hints_after": 0,
@@ -561,61 +802,59 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
                             tmp_dir, f"{contig_name}.hintsfile"
                         )
 
-                        # Collect all hint sources for this contig
                         hint_sources = []
                         alignment_hints_count = 0
-                        bam_hints_count = 0
+                        rna_hints_count = 0
+                        has_alignment_hints = os.path.isfile(augustus_hints)
 
-                        if os.path.isfile(augustus_hints):
+                        if has_alignment_hints:
                             hint_sources.append(augustus_hints)
                             with open(augustus_hints, "r") as f:
                                 alignment_hints_count = sum(
                                     1 for line in f if not line.startswith("#")
                                 )
 
-                        if contig_name in bam_hints_files:
-                            hint_sources.append(bam_hints_files[contig_name])
-                            with open(bam_hints_files[contig_name], "r") as f:
-                                bam_hints_count = sum(
+                        contig_rna_files = rna_hints_by_contig.get(contig_name, [])
+                        for rna_file in contig_rna_files:
+                            hint_sources.append(rna_file)
+                            with open(rna_file, "r") as f:
+                                rna_hints_count += sum(
                                     1 for line in f if not line.startswith("#")
                                 )
 
                         merge_stats["total_hints_before"] += (
-                            alignment_hints_count + bam_hints_count
+                            alignment_hints_count + rna_hints_count
                         )
 
-                        # Join hints if we have multiple sources
                         if len(hint_sources) > 1:
                             joined_hints = os.path.join(
                                 tmp_dir, f"{contig_name}.hintsfile.joined"
                             )
-                            result = annorefine.join_hints(
+                            annorefine.join_hints(
                                 input_files=hint_sources, output_file=joined_hints
                             )
-                            # Replace original hints file with joined version
                             if os.path.isfile(joined_hints):
                                 shutil.move(joined_hints, augustus_hints)
-                                merge_stats["merged"] += 1
-                                # Count final hints
+                                if has_alignment_hints:
+                                    merge_stats["merged"] += 1
+                                else:
+                                    merge_stats["rna_only"] += 1
                                 with open(augustus_hints, "r") as f:
                                     merge_stats["total_hints_after"] += sum(
                                         1 for line in f if not line.startswith("#")
                                     )
-                        elif len(hint_sources) == 1 and contig_name in bam_hints_files:
-                            # Only BAM hints available, use them
-                            shutil.copy(bam_hints_files[contig_name], augustus_hints)
-                            merge_stats["bam_only"] += 1
-                            merge_stats["total_hints_after"] += bam_hints_count
+                        elif len(hint_sources) == 1 and contig_rna_files:
+                            shutil.copy(contig_rna_files[0], augustus_hints)
+                            merge_stats["rna_only"] += 1
+                            merge_stats["total_hints_after"] += rna_hints_count
                         elif len(hint_sources) == 1:
-                            # Only alignment hints available
                             merge_stats["alignment_only"] += 1
                             merge_stats["total_hints_after"] += alignment_hints_count
 
-                    # Log summary
                     logger.info(
                         f"Augustus hints merging complete: {merge_stats['total_hints_after']:,} total hints "
                         f"({merge_stats['merged']} contigs merged, "
-                        f"{merge_stats['bam_only']} BAM-only, "
+                        f"{merge_stats['rna_only']} RNA-only, "
                         f"{merge_stats['alignment_only']} alignment-only)"
                     )
 
@@ -641,7 +880,7 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
 
             genemark_stats = {
                 "merged": 0,
-                "bam_only": 0,
+                "rna_only": 0,
                 "alignment_only": 0,
                 "total_intron_hints": 0,
             }
@@ -658,7 +897,7 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
                 else {}
             )
 
-            # Write per-contig hints and join with BAM hints if available
+            # Write per-contig hints and join with RNA-seq (short-read and/or ONT) hints if available
             for contig in contigs:
                 contig_name = os.path.basename(contig)
                 contig_stem = (
@@ -676,16 +915,16 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
                         for row in contig_gm_hints:
                             hf.write("\t".join(row) + "\n")
 
-                # Join with BAM hints if available
-                if contig_name in bam_hints_files:
+                contig_rna_files = rna_hints_by_contig.get(contig_name, [])
+                if contig_rna_files:
                     try:
                         import annorefine
 
+                        has_alignment_hints = os.path.isfile(hints_file)
                         hint_sources = []
-                        if os.path.isfile(hints_file):
+                        if has_alignment_hints:
                             hint_sources.append(hints_file)
-
-                        hint_sources.append(bam_hints_files[contig_name])
+                        hint_sources.extend(contig_rna_files)
 
                         if len(hint_sources) > 1:
                             joined_hints = os.path.join(
@@ -698,14 +937,17 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
                             )
                             if os.path.isfile(joined_hints):
                                 shutil.move(joined_hints, hints_file)
-                                genemark_stats["merged"] += 1
-                        elif not os.path.isfile(hints_file):
+                                if has_alignment_hints:
+                                    genemark_stats["merged"] += 1
+                                else:
+                                    genemark_stats["rna_only"] += 1
+                        elif not has_alignment_hints:
                             annorefine.join_hints(
-                                input_files=[bam_hints_files[contig_name]],
+                                input_files=hint_sources,
                                 output_file=hints_file,
                                 introns_only=True,
                             )
-                            genemark_stats["bam_only"] += 1
+                            genemark_stats["rna_only"] += 1
                     except Exception as e:
                         logger.error(f"Error joining GeneMark hints: {e}")
                 elif os.path.isfile(hints_file):
@@ -723,7 +965,7 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
                 logger.info(
                     f"GeneMark hints generation complete: {genemark_stats['total_intron_hints']:,} intron hints "
                     f"({genemark_stats['merged']} contigs merged, "
-                    f"{genemark_stats['bam_only']} BAM-only, "
+                    f"{genemark_stats['rna_only']} RNA-only, "
                     f"{genemark_stats['alignment_only']} alignment-only)"
                 )
 
@@ -829,7 +1071,8 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
 
         # get all predictions (copy so we don't mutate external_* collections)
         gene_counts = dict(external_counts)
-        abinitio_preds = list(external_abinitio)
+        gene_counts.update(denovo_counts)
+        abinitio_preds = list(external_abinitio) + list(denovo_preds)
         if checkfile(ProtGenes):
             abinitio_preds.append(ProtGenes)
         if checkfile(TranGenes):
@@ -932,7 +1175,7 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
                 logger.info(f"Memory monitoring data written to: {memory_log_file}")
 
     else:
-        abinitio_preds = list(external_abinitio)
+        abinitio_preds = list(external_abinitio) + list(denovo_preds)
         if checkfile(ProtGenes):
             abinitio_preds.append(ProtGenes)
         if checkfile(TranGenes):
@@ -1141,22 +1384,29 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
             "Existing consensus predictions found with matching inputs, will re-use and continue"
         )
 
-    # Refine UTRs using RNA-seq data if BAM file is provided
-    if (
-        hasattr(args, "bam")
-        and args.bam
-        and hasattr(args, "bam_library")
-        and args.bam_library
-    ):
+    # Refine UTRs using RNA-seq data if short-read BAM or stranded long-read BAM is provided
+    utr_bam = None
+    utr_lib = None
+    if bam and bam_library:
+        utr_bam, utr_lib = bam, bam_library
+    elif long_reads_bam and long_reads_library in ("F", "R"):
+        utr_bam, utr_lib = long_reads_bam, long_reads_library
+    elif long_reads_bam:
+        logger.info(
+            "Skipping post-consensus UTR refinement for unstranded long-read BAM "
+            f"(--long-reads-library={long_reads_library}); annorefine-ont models already include UTRs in consensus"
+        )
+
+    if utr_bam and utr_lib:
         rebuild_utr, utr_reason = utr_refinement_needs_rebuild(
-            refined_consensus, utr_record, Consensus, args.bam, args.bam_library
+            refined_consensus, utr_record, Consensus, utr_bam, utr_lib
         )
         if rebuild_utr:
             if checkfile(refined_consensus):
                 logger.info(f"Re-running UTR refinement: {utr_reason}")
             remove_files([refined_consensus, utr_record])
             logger.info(
-                f"Refining UTRs using RNA-seq data from BAM file (library type: {args.bam_library})"
+                f"Refining UTRs using RNA-seq data from BAM file (library type: {utr_lib})"
             )
             try:
                 import annorefine
@@ -1165,12 +1415,12 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
                 annorefine_output = os.path.join(
                     misc_dir, "consensus.predictions.utr_refined.tmp.gff3"
                 )
-                result = annorefine.refine(
+                annorefine.refine(
                     fasta_file=GenomeFasta,
                     gff3_file=Consensus,
-                    bam_file=args.bam,
+                    bam_file=utr_bam,
                     output_file=annorefine_output,
-                    library_type=args.bam_library,
+                    library_type=utr_lib,
                     threads=args.cpus,
                     contig_map=contig_name_map,
                     enable_novel_gene_detection=False,  # Conservative: only refine existing models
@@ -1186,7 +1436,7 @@ def _run_predict_body(args, params, logger, log, misc_dir, res_dir, log_dir, tmp
                     # Use refined version (original Consensus remains untouched on disk)
                     logger.info("UTR refinement completed successfully")
                     write_utr_refinement_record(
-                        utr_record, Consensus, args.bam, args.bam_library
+                        utr_record, Consensus, utr_bam, utr_lib
                     )
                     Consensus = refined_consensus
                 else:
@@ -1821,7 +2071,11 @@ def calculate_weights(scores, cli_weights):
         if k in usr_weights:
             weights[k] = usr_weights.get(k)
         else:
-            if (
+            if k in RNASEQ_DENOVO_SOURCES:
+                # Condition-specific RNA-seq sets only express a subset of genes,
+                # so avoid penalizing high-precision models for lower genome-wide BUSCO.
+                weights[k] = 2 if v.get("busco", 0.0) > 0.0 else 1
+            elif (
                 "train" not in v
             ):  # these are either user entered or from gapmm2/miniprot
                 # can only do augustus busco comparison here

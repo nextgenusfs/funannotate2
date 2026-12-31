@@ -21,10 +21,24 @@ Optional Arguments
 ----------------
 
 * ``-t, --training-set``: Training set to use in GFF3 format
+* ``-b, --bam``: Short-read RNA-seq BAM (sorted & indexed) to build training models via ``annorefine.denovo()`` (``min_novel_gene_coverage=15``)
+* ``--bam-library``: Short-read RNA-seq library strandedness (required if ``--bam`` is set): ``RF``, ``FR``, ``UU``, ``F``, ``R``, ``U``
+* ``-lb, --long-reads-bam``: Long-read (ONT/PacBio) RNA-seq BAM (sorted & indexed) to build training models via ``annorefine.denovo(long_reads=True)`` (``min_novel_gene_coverage=5``)
+* ``--long-reads-library``: Long-read RNA-seq strandedness (default: ``auto`` uses ``ts:A``/``XS:A`` tags + splice motifs for ONT cDNA; use ``F`` for ONT Direct RNA or PacBio Iso-Seq)
 * ``--strain``: Strain/isolate name
 * ``--cpus``: Number of CPUs to use (default: 2)
 * ``--optimize-augustus``: Run Augustus mediated optimized training (not recommended) (default: False)
 * ``--header-len``: Max length for fasta headers (default: 100)
+
+Example Combining Short-Read and ONT Long-Read BAMs
+---------------------------------------------------
+
+.. code-block:: bash
+
+    funannotate2 train -f genome.fasta -s "Aspergillus niger" -o train_results \
+        --bam illumina.bam --bam-library RF \
+        --long-reads-bam ont_cdna.bam --long-reads-library auto \
+        --cpus 8
 
 Training Process
 --------------
@@ -37,11 +51,11 @@ The ``train`` command performs the following steps:
    * Headers are checked to ensure they are not too long
    * Contigs are checked for non-IUPAC characters
 
-2. **Generate a training set** (if not provided):
+2. **Generate a training set** (if ``--training-set`` is not provided):
 
-   * BUSCOlite is used to identify conserved single-copy orthologs in the genome
-   * The identified orthologs are used to create a training set of gene models
-   * The training set is filtered to remove problematic gene models
+   * If ``--bam`` and/or ``--long-reads-bam`` is provided, ``annorefine.denovo()`` builds species-specific complete coding gene models directly from RNA-seq alignments (if fewer than 500 multi-exon models are found, BUSCOlite models are added to supplement the training set)
+   * Otherwise, BUSCOlite is used to identify conserved single-copy orthologs in the genome
+   * The training set is filtered to remove incomplete, redundant, or overlapping gene models
 
 3. **Split the training set**:
 

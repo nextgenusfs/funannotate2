@@ -1160,6 +1160,88 @@ def write_utr_refinement_record(record, consensus, bam_file, bam_library):
         json.dump(payload, outfile, indent=2, sort_keys=True)
 
 
+def denovo_predictions_needs_rebuild(
+    pred_gff,
+    record,
+    fasta_file,
+    bam_file,
+    library_type,
+    long_reads=False,
+    min_protein_length=None,
+    max_protein_length=None,
+):
+    """
+    Decide whether cached annorefine de novo predictions can be re-used for the given inputs.
+    """
+    if not checkfile(pred_gff):
+        return True, "no existing de novo predictions found"
+    try:
+        raw = load_json(record)
+        if not isinstance(raw, dict):
+            raise TypeError("record must be a JSON object")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return True, "no record of the inputs used for existing de novo predictions"
+
+    reasons = []
+    curr_fasta_sha = file_sha256(fasta_file)
+    if raw.get("fasta_sha256") != curr_fasta_sha:
+        reasons.append("genome FASTA changed")
+
+    abs_bam = os.path.abspath(bam_file) if bam_file else None
+    bam_size = os.stat(bam_file).st_size if bam_file and os.path.isfile(bam_file) else None
+    if raw.get("bam_file") != abs_bam or raw.get("bam_size") != bam_size:
+        reasons.append(f"bam file changed ({raw.get('bam_file', 'unknown')} -> {abs_bam})")
+
+    if raw.get("library_type") != library_type:
+        reasons.append(
+            f"library_type changed ({raw.get('library_type', 'unknown')} -> {library_type})"
+        )
+
+    if bool(raw.get("long_reads", False)) != bool(long_reads):
+        reasons.append(
+            f"long_reads changed ({raw.get('long_reads', False)} -> {bool(long_reads)})"
+        )
+
+    if raw.get("min_protein_length") != min_protein_length:
+        reasons.append(
+            f"min_protein_length changed ({raw.get('min_protein_length')} -> {min_protein_length})"
+        )
+
+    if raw.get("max_protein_length") != max_protein_length:
+        reasons.append(
+            f"max_protein_length changed ({raw.get('max_protein_length')} -> {max_protein_length})"
+        )
+
+    if reasons:
+        return True, "; ".join(reasons)
+    return False, "de novo prediction inputs unchanged"
+
+
+def write_denovo_predictions_record(
+    record,
+    fasta_file,
+    bam_file,
+    library_type,
+    long_reads=False,
+    min_protein_length=None,
+    max_protein_length=None,
+):
+    """
+    Write the inputs used for annorefine de novo predictions to a JSON record.
+    """
+    payload = {
+        "fasta_sha256": file_sha256(fasta_file),
+        "bam_file": os.path.abspath(bam_file) if bam_file else None,
+        "bam_size": os.stat(bam_file).st_size if bam_file and os.path.isfile(bam_file) else None,
+        "library_type": library_type,
+        "long_reads": bool(long_reads),
+        "min_protein_length": min_protein_length,
+        "max_protein_length": max_protein_length,
+    }
+    with open(record, "w") as outfile:
+        json.dump(payload, outfile, indent=2, sort_keys=True)
+
+
 def remove_files(paths):
     """
     Remove the files that exist from a list of paths.
@@ -1887,7 +1969,12 @@ def rename_gff_contigs(gff, output, contigHeaderMap):
 
 
 def filter_and_write_gff3(
-    input_gff, output_gff, min_protein_length=30, max_protein_length=30000, sort_features=False
+    input_gff,
+    output_gff,
+    min_protein_length=30,
+    max_protein_length=30000,
+    sort_features=False,
+    source=None,
 ):
     """
     Filter gene models by per-transcript protein length while writing GFF3 file.
@@ -1902,6 +1989,7 @@ def filter_and_write_gff3(
     - min_protein_length (int): Minimum protein length in amino acids (default: 30).
     - max_protein_length (int): Maximum protein length in amino acids (default: 30000).
     - sort_features (bool): If True, sort CDS/exon features within each transcript for gfftk compatibility (default: False).
+    - source (str, optional): If provided, replace GFF3 column 2 (source) on every written feature line.
 
     Returns:
     - dict: Dictionary with keys 'kept' and 'filtered' containing counts of genes.
@@ -2004,6 +2092,10 @@ def filter_and_write_gff3(
                 cols = line.rstrip("\n").split("\t")
                 if len(cols) < 9:
                     continue
+
+                if source is not None:
+                    cols[1] = source
+                    line = "\t".join(cols) + "\n"
 
                 feature_type = cols[2]
                 start = int(cols[3])

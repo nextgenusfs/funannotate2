@@ -2933,6 +2933,113 @@ def evidence2hints(prot, tran, all_contigs, outdir):
                 p.wait()
 
 
+def gff3_models_to_hints(
+    gff3_file,
+    out_dir,
+    all_contigs,
+    priority=4,
+    source="E",
+    min_intron=11,
+    max_intron=3000,
+    suffix=".ont_hints.gff",
+):
+    """Convert splice-corrected GFF3 gene models into per-contig Augustus/GeneMark hint files.
+
+    Streams exon rows grouped by transcript ``Parent`` ID (no genome FASTA reload) and writes
+    ``exonpart`` (terminal exons), ``exon`` (internal exons), ``intron``, ``dss``, and ``ass``
+    hints matching ``annorefine bam2hints`` coordinates and strand conventions.
+
+    Args:
+        gff3_file (str): Input GFF3 file (e.g. from ``annorefine.denovo(long_reads=True)``).
+        out_dir (str): Directory where per-contig hint files are written.
+        all_contigs (list): Contig FASTA paths; only matching basenames (without ``.fasta``) are emitted.
+        priority (int, optional): Hint priority (``pri=``). Defaults to 4.
+        source (str, optional): Hint source tag (``src=``). Defaults to "E".
+        min_intron (int, optional): Minimum intron length (bp). Defaults to 11.
+        max_intron (int, optional): Maximum intron length (bp). Defaults to 3000.
+        suffix (str, optional): Output filename suffix appended to each contig FASTA basename.
+
+    Returns:
+        dict[str, str]: Mapping of contig FASTA basename -> generated hint file path.
+    """
+    if not checkfile(gff3_file):
+        return {}
+
+    contig_to_basename = {}
+    for contig_path in all_contigs:
+        c_name = os.path.basename(contig_path)
+        c_stem = c_name[:-6] if c_name.endswith(".fasta") else os.path.splitext(c_name)[0]
+        contig_to_basename[c_stem] = c_name
+
+    # Collect exon spans per (contig_stem, strand, parent_tx_id)
+    tx_exons = {}
+    with open(gff3_file, "r") as infile:
+        for line in infile:
+            if not line or line.startswith("#"):
+                continue
+            cols = line.rstrip("\r\n").split("\t")
+            if len(cols) < 9 or cols[2] != "exon":
+                continue
+            c_stem = cols[0]
+            if c_stem not in contig_to_basename:
+                continue
+            try:
+                start = int(cols[3])
+                end = int(cols[4])
+            except ValueError:
+                continue
+            if start > end:
+                start, end = end, start
+            strand = cols[6] if cols[6] in ("+", "-") else "."
+            parent_ids = []
+            for attr in cols[8].split(";"):
+                if attr.startswith("Parent="):
+                    parent_ids = [p.strip() for p in attr[7:].split(",") if p.strip()]
+                    break
+            if not parent_ids:
+                continue
+            for pid in parent_ids:
+                tx_exons.setdefault((c_stem, strand, pid), []).append((start, end))
+
+    hints_by_contig = {}
+    attr_tail = f"pri={priority};src={source}"
+    for (c_stem, strand, _pid), exons in tx_exons.items():
+        exons.sort(key=lambda seg: (seg[0], seg[1]))
+        bucket = hints_by_contig.setdefault(c_stem, [])
+        n_exons = len(exons)
+        for idx, (ex_start, ex_end) in enumerate(exons):
+            ftype = "exonpart" if (idx == 0 or idx == n_exons - 1) else "exon"
+            bucket.append((ex_start, ex_end, ftype, strand, 0))
+            if idx < n_exons - 1:
+                intron_start = ex_end + 1
+                intron_end = exons[idx + 1][0] - 1
+                intron_len = intron_end - intron_start + 1
+                if intron_len >= min_intron and (max_intron <= 0 or intron_len <= max_intron):
+                    bucket.append((intron_start, intron_end, "intron", strand, 1))
+                    if strand == "-":
+                        dss_pos, ass_pos = intron_end, intron_start
+                    else:
+                        dss_pos, ass_pos = intron_start, intron_end
+                    bucket.append((dss_pos, dss_pos, "dss", strand, 0))
+                    bucket.append((ass_pos, ass_pos, "ass", strand, 0))
+
+    os.makedirs(out_dir, exist_ok=True)
+    written = {}
+    for c_stem, rows in hints_by_contig.items():
+        if not rows:
+            continue
+        rows.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
+        c_name = contig_to_basename[c_stem]
+        out_path = os.path.join(out_dir, f"{c_name}{suffix}")
+        with open(out_path, "w") as outfile:
+            for start, end, ftype, strand, score in rows:
+                outfile.write(
+                    f"{c_stem}\tb2h\t{ftype}\t{start}\t{end}\t{score}\t{strand}\t.\t{attr_tail}\n"
+                )
+        written[c_name] = out_path
+    return written
+
+
 def calculate_similarity(query, reference):
     """
     Calculate annotation edit distance (AED) and other metrics between two sets of coordinates.
